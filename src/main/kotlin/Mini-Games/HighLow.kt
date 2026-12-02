@@ -1,0 +1,47 @@
+object HighLowGame : MiniGame {
+    override val id = "highlow"
+    override val displayName = "Higher or Lower"
+
+    override suspend fun play(
+        aId: Int, bId: Int, aName: String, bName: String,
+        out: suspend (Int, JsonObject) -> Unit,
+        broadcast: suspend (JsonObject) -> Unit,
+        input: suspend (Int, Long) -> JsonElement?,
+        rng: Random,
+    ): Int {
+        val base = rng.nextInt(2, 15)               // 2..14
+        val next = rng.nextInt(2, 15)
+        broadcast(buildJsonObject {
+            put("type", "minigame"); put("game", id); put("stage", "base")
+            put("base", base); put("action", "higherOrLower")
+        })
+
+        suspend fun guess(pid: Int): String? {
+            val payload = input(pid, 15_000) as? JsonObject ?: return null
+            return payload["guess"]?.jsonPrimitive?.content
+                ?.takeIf { it in setOf("higher", "lower") }
+        }
+        val ga = guess(aId)
+        val gb = guess(bId)
+
+        fun correct(g: String?): Boolean = when (g) {
+            "higher" -> next > base
+            "lower"  -> next < base
+            else     -> false     // timeout counts as wrong
+        }
+        val ca = correct(ga); val cb = correct(gb)
+
+        val loser = when {
+            ca && !cb -> bId
+            !ca && cb -> aId
+            else      -> aId        // tie / both wrong -> attacker loses
+        }
+        broadcast(buildJsonObject {
+            put("type", "minigame"); put("game", id); put("stage", "result")
+            put("base", base); put("next", next)
+            put("aGuess", ga ?: "timeout"); put("bGuess", gb ?: "timeout")
+            put("loser", loser)
+        })
+        return loser
+    }
+}

@@ -1,0 +1,59 @@
+@Composable
+fun GameScreen(client: GameClient, s: RemoteState) {
+    val snap = s.snapshot ?: return
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        PlayerStrip(snap, client.myId)
+        Spacer(Modifier.height(8.dp))
+        TurnBanner(snap, s.turnDeadlineMs)
+        Spacer(Modifier.height(8.dp))
+        LudoBoard(
+            snapshot = snap,
+            myId = client.myId,
+            piecePainter = painterResource("Player.webp"),
+            onPieceTapped = { pid, idx ->
+                if (pid == client.myId && pid == snap.currentTurn) client.sendMove(idx)
+            },
+        )
+        if (snap.winner != null) {
+            Spacer(Modifier.height(16.dp))
+            Text("🏆 Winner: ${snap.players.first { it.id == snap.winner }.name}",
+                fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun PlayerStrip(snap: GameSnapshot, myId: Int) {
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        snap.players.forEachIndexed { i, p ->
+            val online = p.online
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(
+                    Modifier.size(16.dp).background(
+                        color = PLAYER_COLORS[i % PLAYER_COLORS.size],
+                        shape = androidx.compose.foundation.shape.CircleShape,
+                    )
+                )
+                Text(p.name + if (p.id == myId) " (you)" else "",
+                    fontSize = 12.sp)
+                Text(if (online) "online" else "offline",
+                    fontSize = 10.sp,
+                    color = if (online) Color(0xFF2E7D32) else Color.Red)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TurnBanner(snap: GameSnapshot, deadlineMs: Long?) {
+    val current = snap.players.firstOrNull { it.id == snap.currentTurn } ?: return
+    var remaining by remember(deadlineMs) { mutableStateOf(60) }
+    LaunchedEffect(deadlineMs) {
+        while (remaining > 0) {
+            kotlinx.coroutines.delay(1000)
+            remaining = ((deadlineMs ?: 0L) - System.currentTimeMillis())
+                .coerceAtLeast(0L).div(1000).toInt()
+        }
+    }
+    Text("Turn: ${current.name}   (${remaining}s)", fontSize = 18.sp)
+}
