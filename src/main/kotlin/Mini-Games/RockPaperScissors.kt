@@ -1,3 +1,8 @@
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.serialization.json.*
+import kotlin.random.Random
+
 object RockPaperScissorsGame : MiniGame {
     override val id = "rps"
     override val displayName = "Rock Paper Scissors"
@@ -19,10 +24,11 @@ object RockPaperScissorsGame : MiniGame {
         broadcast(prompt)
 
         // Collect both simultaneously.
-        val aPick = coroutineScope { async { readPick(aId, input) } }
-        val bPick = coroutineScope { async { readPick(bId, input) } }
-        val pa = aPick.await()
-        val pb = bPick.await()
+        val (pa, pb) = coroutineScope {
+            val aPick = async { readPick(aId, input) }
+            val bPick = async { readPick(bId, input) }
+            aPick.await() to bPick.await()
+        }
 
         val loser = when {
             pa == null && pb == null -> aId

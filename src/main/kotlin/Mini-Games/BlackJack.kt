@@ -1,3 +1,6 @@
+import kotlinx.serialization.json.*
+import kotlin.random.Random
+
 object BlackjackGame : MiniGame {
     override val id = "blackjack"
     override val displayName = "Blackjack"

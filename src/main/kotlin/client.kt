@@ -12,6 +12,8 @@ import io.ktor.network.selector.*
 import io.ktor.network.sockets.*
 import io.ktor.utils.io.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import kotlin.random.Random
 
@@ -32,26 +34,29 @@ class GameClient(val host: String, val port: Int) {
 
     private lateinit var write: ByteWriteChannel
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val writeMutex = Mutex()
 
-    suspend fun connect(name: String) = coroutineScope {
+    suspend fun connect(name: String, targetHost: String = host) = withContext(Dispatchers.IO) {
         myName = name
         myId = Random.nextInt(1000, 9999)
-        val socket = aSocket(SelectorManager(Dispatchers.IO)).tcp().connect(host, port)
+        val socket = aSocket(SelectorManager(Dispatchers.IO)).tcp().connect(targetHost, port)
         write = socket.openWriteChannel(autoFlush = true)
         val read = socket.openReadChannel()
 
-        write.writeStringUtf8(Msg.join(myId, name))
+        writeMutex.withLock {
+            write.writeStringUtf8(Msg.join(myId, name))
+        }
 
-        launch { // reader + heartbeat
+        scope.launch { // reader
             while (true) {
                 val line = read.readUTF8Line() ?: break
                 handle(line)
             }
         }
-        launch { // heartbeat
+        scope.launch { // heartbeat
             while (true) {
                 delay(10_000)
-                runCatching { write.writeStringUtf8(Msg.ping()) }
+                sendLine(Msg.ping())
             }
         }
     }
@@ -62,16 +67,23 @@ class GameClient(val host: String, val port: Int) {
         mini.rawSend = { payload -> sendMiniPayload(payload) }
     }
 
-    fun sendMiniPayload(payload: JsonObject) {
-        runCatching {
-            write.writeStringUtf8(
-                buildJsonObject {
-                    put("type", "minigame")
-                    put("playerId", myId)
-                    put("payload", payload)
-                }.toString() + "\n"
-            )
+    private fun sendLine(line: String) {
+        scope.launch {
+            if (!::write.isInitialized) return@launch
+            writeMutex.withLock {
+                runCatching { write.writeStringUtf8(line) }
+            }
         }
+    }
+
+    fun sendMiniPayload(payload: JsonObject) {
+        sendLine(
+            buildJsonObject {
+                put("type", "minigame")
+                put("playerId", myId)
+                put("payload", payload)
+            }.toString() + "\n"
+        )
     }
     
     private fun handle(line: String) {
@@ -103,12 +115,20 @@ class GameClient(val host: String, val port: Int) {
                         o["online"]!!.jsonPrimitive.boolean,
                     )
                 }
+                val safeCells = obj["safeCells"]?.jsonArray?.map { it.jsonPrimitive.int } ?: emptyList()
+                val safeStays = obj["safeStays"]?.jsonObject?.entries?.associate { (k, v) ->
+                    k.toInt() to v.jsonArray.map { it.jsonPrimitive.int }
+                } ?: emptyMap()
+                val currentRoll = obj["currentRoll"]?.takeIf { !it.toString().equals("null", true) }?.jsonPrimitive?.int
                 val snap = GameSnapshot(
                     currentTurn = obj["currentTurn"]!!.jsonPrimitive.int,
                     round = obj["round"]!!.jsonPrimitive.int,
                     pieces = pieces,
                     players = players,
                     winner = obj["winner"]?.takeIf { !it.toString().equals("null", true) }?.jsonPrimitive?.int,
+                    safeCells = safeCells,
+                    safeStays = safeStays,
+                    currentRoll = currentRoll,
                 )
                 state.value = state.value.copy(inLobby = false, snapshot = snap,
                     turnDeadlineMs = obj["turnDeadlineMs"]?.takeIf { !it.toString().equals("null", true) }?.jsonPrimitive?.long)
@@ -123,17 +143,17 @@ class GameClient(val host: String, val port: Int) {
                     logs = state.value.logs + "[mini] ${obj["game"]?.jsonPrimitive?.content} / ${obj["stage"]?.jsonPrimitive?.content}"
                 )
             }
-            "ping" -> runCatching { write.writeStringUtf8(Msg.pong()) }
+            "ping" -> sendLine(Msg.pong())
             "error" -> state.value = state.value.copy(
                 logs = state.value.logs + "ERROR: " + obj["reason"]!!.jsonPrimitive.content)
         }
     }
 
-    fun setPlayerCount(n: Int) = runCatching { write.writeStringUtf8(
-        buildJsonObject { put("type", "setPlayerCount"); put("count", n) }.toString() + "\n") }
-    fun startGame() = runCatching { write.writeStringUtf8("""{"type":"startGame"}""" + "\n") }
-    fun sendMove(pieceIndex: Int) = runCatching {
-        write.writeStringUtf8(Msg.move(myId, pieceIndex)) }
-    fun sendMiniChoice(c: Int) = runCatching {
-        write.writeStringUtf8(Msg.miniInput(myId, c)) }
+    fun setPlayerCount(n: Int) = sendLine(
+        buildJsonObject { put("type", "setPlayerCount"); put("count", n) }.toString() + "\n"
+    )
+    fun startGame() = sendLine("""{"type":"startGame"}""" + "\n")
+    fun sendRoll() = sendLine(Msg.roll())
+    fun sendMove(pieceIndex: Int) = sendLine(Msg.move(myId, pieceIndex))
+    fun sendMiniChoice(c: Int) = sendLine(Msg.miniInput(myId, c))
 }

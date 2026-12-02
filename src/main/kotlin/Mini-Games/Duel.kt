@@ -1,3 +1,9 @@
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.serialization.json.*
+import kotlin.random.Random
+
 object Duel : MiniGame {
     override val id = "Duel"
     override val displayName = "Duel"

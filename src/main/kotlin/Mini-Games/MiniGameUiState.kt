@@ -34,6 +34,8 @@ sealed class MiniGameUiState {
 }
 
 class MiniGameController(private val client: GameClient) {
+    var rawSend: (JsonObject) -> Unit = {}
+
     var state by mutableStateOf<MiniGameUiState>(MiniGameUiState.Idle)
         private set
 
@@ -71,7 +73,7 @@ class MiniGameController(private val client: GameClient) {
                 )
                 else -> state
             }
-            "reaction" -> when (stage) {
+            "reaction", "Duel" -> when (stage) {
                 "wait" -> MiniGameUiState.ReactionWait
                 "go" -> MiniGameUiState.ReactionGo(System.currentTimeMillis())
                 "result" -> MiniGameUiState.ReactionResult(obj.int("loser"))

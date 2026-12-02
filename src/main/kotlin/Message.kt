@@ -46,6 +46,10 @@ object Msg {
         put(TYPE, "move"); put("playerId", playerId); put("pieceIndex", pieceIndex)
     }.toLine()
 
+    fun roll(): String = buildJsonObject {
+        put(TYPE, "roll")
+    }.toLine()
+
     /**
      * Mini-game input. `payload` shape depends on the game:
      *   blackjack  {action: "hit" | "stand"}
@@ -55,6 +59,10 @@ object Msg {
      */
     fun miniGameInput(playerId: Int, payload: JsonObject): String = buildJsonObject {
         put(TYPE, "minigame"); put("playerId", playerId); put("payload", payload)
+    }.toLine()
+
+    fun miniInput(playerId: Int, choice: Int): String = buildJsonObject {
+        put(TYPE, "minigame"); put("playerId", playerId); put("choice", choice)
     }.toLine()
 
     fun ping(): String = buildJsonObject { put(TYPE, "ping") }.toLine()
@@ -75,6 +83,7 @@ object Msg {
         put("currentTurn", snap.currentTurn)
         put("round", snap.round)
         snap.winner?.let { put("winner", it) } ?: put("winner", JsonNull)
+        snap.currentRoll?.let { put("currentRoll", it) } ?: put("currentRoll", JsonNull)
         put("pieces", JsonArray(snap.pieces.map { JsonPrimitive(it) }))
         put("players", JsonArray(snap.players.map { it.toJson() }))
         turnDeadlineMs?.let { put("turnDeadlineMs", it) } ?: put("turnDeadlineMs", JsonNull)
@@ -91,7 +100,7 @@ object Msg {
      * own JsonObject; this function just stamps the type and adds the
      * common `game`/`stage` fields.
      */
-    fun miniGameStage(game: String, stage: String, body: JsonObject.() -> Unit): String =
+    fun miniGameStage(game: String, stage: String, body: JsonObjectBuilder.() -> Unit): String =
         buildJsonObject {
             put(TYPE, "minigame")
             put("game", game)

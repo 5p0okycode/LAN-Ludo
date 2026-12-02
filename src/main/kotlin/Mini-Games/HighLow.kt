@@ -1,3 +1,8 @@
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.serialization.json.*
+import kotlin.random.Random
+
 object HighLowGame : MiniGame {
     override val id = "highlow"
     override val displayName = "Higher or Lower"
@@ -21,8 +26,11 @@ object HighLowGame : MiniGame {
             return payload["guess"]?.jsonPrimitive?.content
                 ?.takeIf { it in setOf("higher", "lower") }
         }
-        val ga = guess(aId)
-        val gb = guess(bId)
+        val (ga, gb) = coroutineScope {
+            val a = async { guess(aId) }
+            val b = async { guess(bId) }
+            a.await() to b.await()
+        }
 
         fun correct(g: String?): Boolean = when (g) {
             "higher" -> next > base

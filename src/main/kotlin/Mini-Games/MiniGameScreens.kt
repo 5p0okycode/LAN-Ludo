@@ -36,12 +36,12 @@ fun MiniGameOverlay(
             when (s) {
                 is MiniGameUiState.BlackjackHand -> BlackjackScreen(s, controller)
                 is MiniGameUiState.RpsPick       -> RpsScreen(s, controller)
-                is MiniGameUiState.RpsResult     -> RpsResultScreen(s, myId)
+                is MiniGameUiState.RpsResult     -> RpsResultScreen(s, myId, controller)
                 is MiniGameUiState.HighLowPick   -> HighLowScreen(s, controller)
-                is MiniGameUiState.HighLowResult -> HighLowResultScreen(s, myId)
+                is MiniGameUiState.HighLowResult -> HighLowResultScreen(s, myId, controller)
                 is MiniGameUiState.ReactionWait  -> ReactionWaitScreen()
                 is MiniGameUiState.ReactionGo    -> ReactionGoScreen(s, controller)
-                is MiniGameUiState.ReactionResult-> ReactionResultScreen(s, myId)
+                is MiniGameUiState.ReactionResult-> ReactionResultScreen(s, myId, controller)
                 is MiniGameUiState.Finished      -> FinishedScreen(s, myId, controller)
                 MiniGameUiState.Idle             -> {}
             }
@@ -71,7 +71,9 @@ private fun BlackjackScreen(s: MiniGameUiState.BlackjackHand, controller: MiniGa
         color = if (bust) Color.Red else MaterialTheme.colorScheme.onSurface)
 
     Spacer(Modifier.height(32.dp))
-    if (s.finalScore == null && !bust) {
+    if (s.hand.isEmpty() && s.finalScore == null) {
+        Text("Waiting for your turn…", fontSize = 20.sp)
+    } else if (s.finalScore == null && !bust) {
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Button(onClick = {
                 controller.sendJson(buildJsonObject { put("action", "hit") })
@@ -81,7 +83,7 @@ private fun BlackjackScreen(s: MiniGameUiState.BlackjackHand, controller: MiniGa
             }) { Text("Stand") }
         }
     } else if (s.finalScore != null) {
-        Text("Final: ${s.finalScore}", fontSize = 20.sp)
+        Text("Final: ${s.finalScore} — waiting for result…", fontSize = 20.sp)
     } else {
         Text("Bust!", fontSize = 28.sp, color = Color.Red, fontWeight = FontWeight.Bold)
     }
@@ -107,6 +109,11 @@ private fun CardFace(value: Int) {
 
 @Composable
 private fun RpsScreen(s: MiniGameUiState.RpsPick, controller: MiniGameController) {
+    LaunchedEffect(controller) {
+        RpsController.send = { pick ->
+            controller.sendJson(buildJsonObject { put("pick", pick) })
+        }
+    }
     var seconds by remember { mutableStateOf((s.timeoutMs / 1000).toInt()) }
     LaunchedEffect(s.timeoutMs) {
         while (seconds > 0) { delay(1000); seconds-- }
@@ -145,7 +152,7 @@ object RpsController {
 }
 
 @Composable
-private fun RpsResultScreen(s: MiniGameUiState.RpsResult, myId: Int) {
+private fun RpsResultScreen(s: MiniGameUiState.RpsResult, myId: Int, controller: MiniGameController) {
     Text("Result", fontSize = 32.sp, fontWeight = FontWeight.Bold)
     Spacer(Modifier.height(24.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(48.dp)) {
@@ -161,6 +168,8 @@ private fun RpsResultScreen(s: MiniGameUiState.RpsResult, myId: Int) {
         fontWeight = FontWeight.Bold,
         color = if (iLost) Color.Red else Color(0xFF2E7D32),
     )
+    Spacer(Modifier.height(24.dp))
+    Button(onClick = { controller.reset() }) { Text("Continue") }
 }
 
 // ============================================================
@@ -192,7 +201,7 @@ private fun HighLowScreen(s: MiniGameUiState.HighLowPick, controller: MiniGameCo
 }
 
 @Composable
-private fun HighLowResultScreen(s: MiniGameUiState.HighLowResult, myId: Int) {
+private fun HighLowResultScreen(s: MiniGameUiState.HighLowResult, myId: Int, controller: MiniGameController) {
     Text("Result", fontSize = 32.sp, fontWeight = FontWeight.Bold)
     Spacer(Modifier.height(24.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(48.dp),
@@ -208,6 +217,8 @@ private fun HighLowResultScreen(s: MiniGameUiState.HighLowResult, myId: Int) {
     Text(if (iLost) "You lost" else "You won", fontSize = 28.sp,
         fontWeight = FontWeight.Bold,
         color = if (iLost) Color.Red else Color(0xFF2E7D32))
+    Spacer(Modifier.height(24.dp))
+    Button(onClick = { controller.reset() }) { Text("Continue") }
 }
 
 // ============================================================
@@ -260,13 +271,15 @@ private fun ReactionGoScreen(s: MiniGameUiState.ReactionGo, controller: MiniGame
 }
 
 @Composable
-private fun ReactionResultScreen(s: MiniGameUiState.ReactionResult, myId: Int) {
+private fun ReactionResultScreen(s: MiniGameUiState.ReactionResult, myId: Int, controller: MiniGameController) {
     Text("Result", fontSize = 32.sp, fontWeight = FontWeight.Bold)
     Spacer(Modifier.height(24.dp))
     val iLost = s.loser == myId
     Text(if (iLost) "Too slow!" else "You won!", fontSize = 28.sp,
         fontWeight = FontWeight.Bold,
         color = if (iLost) Color.Red else Color(0xFF2E7D32))
+    Spacer(Modifier.height(24.dp))
+    Button(onClick = { controller.reset() }) { Text("Continue") }
 }
 
 
