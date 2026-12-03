@@ -157,7 +157,7 @@ private fun LobbyScreen(client: GameClient, s: RemoteState) {
                 onClick = { client.startGame() },
                 enabled = s.lobbyPlayers.isNotEmpty(),
             ) {
-                Text(if (s.lobbyPlayers.size == 1) "Start Solo (+4 Bots)" else "Start Game")
+                Text("Start Game")
             }
         } else {
             Text("Waiting for host to start the game…")

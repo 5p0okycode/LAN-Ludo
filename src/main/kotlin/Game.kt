@@ -17,7 +17,15 @@ const val TURN_TIMEOUT_MS = 60_000L
 // "Home" / final position is BOARD_SIZE - 1 for simplicity here; adjust
 // if your board uses a separate home column.
 val START_CELLS = setOf(0, 13, 26, 39)
-val EFFECT_CELLS = setOf(5, 18, 31, 44)
+
+// One effect per marked path cell. The board draws that effect's icon,
+// and landing on the cell grants it.
+val EFFECT_CELLS: Map<Int, EFFECTS> = mapOf(
+    5 to EFFECTS.PLUS_ONE,
+    18 to EFFECTS.PLUS_TWO,
+    31 to EFFECTS.MULT_TWO,
+    44 to EFFECTS.SHIELD,
+)
 
 enum class Phase { LOBBY, PLAYING, ENDED }
 
@@ -161,8 +169,8 @@ class Game(private val handicap: HandicapConfig? = null) {
         // Put every participant online BEFORE adding offline bots.
         players.forEach { it.online = true }
 
-        if (players.size == 1) {
-            for (i in 1..4) {
+        if (players.size < selectedPlayerCount) {
+            for (i in 1..selectedPlayerCount-1) {
                 players.add(Player(-100 - i, "Bot $i", 4).apply { online = false })
             }
         } else {
@@ -273,7 +281,7 @@ class Game(private val handicap: HandicapConfig? = null) {
                     broadcastSystem("${players.first { it.id == loser }.name} lost the mini-game.")
                 }
             }
-            if (dest in EFFECT_CELLS) handleEffect(p)
+            if (dest in EFFECT_CELLS) handleEffect(p, dest)
         } else {
             broadcastSystem("${p.name} rolled $roll (no legal moves).")
         }
@@ -331,7 +339,7 @@ class Game(private val handicap: HandicapConfig? = null) {
             }
         }
 
-        if (dest in EFFECT_CELLS) handleEffect(p)
+        if (dest in EFFECT_CELLS) handleEffect(p, dest)
 
         tickEffects(p)
         currentRoll = null
@@ -339,10 +347,10 @@ class Game(private val handicap: HandicapConfig? = null) {
         broadcastState()
     }
 
-    private suspend fun handleEffect(p: Player) {
-        val effect = EFFECTS.entries.random(rng)
+    private suspend fun handleEffect(p: Player, cell: Int) {
+        val effect = EFFECT_CELLS[cell] ?: return
         p.effects.add(effect to 2)
-        broadcastSystem("${p.name} landed on an effect square and got $effect!")
+        broadcastSystem("${p.name} landed on the ${effect.label} square!")
     }
 
     private fun tickEffects(p: Player) {
@@ -488,7 +496,7 @@ class Game(private val handicap: HandicapConfig? = null) {
         val i = players.indexOfFirst { it.id == currentTurn }
 
         val snapshotNow = players.associate { it.id to it.pieces }
-        safe.rotate(snapshotNow)
+        if(currentTurn ==0 ) safe.rotate(snapshotNow)
         val expired = safe.bumpStays(snapshotNow)
         for ((pid, idx) in expired) {
             val p = players.first { it.id == pid }

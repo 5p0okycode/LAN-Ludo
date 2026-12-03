@@ -1,4 +1,9 @@
-enum class EFFECTS { PLUS_ONE, PLUS_TWO, MULT_TWO, SHIELD }
+enum class EFFECTS(val label: String) {
+    PLUS_ONE("+1"),
+    PLUS_TWO("+2"),
+    MULT_TWO("x2"),
+    SHIELD("Shield"),
+}
 
 data class HandicapConfig(
     val targetPlayerId: Int,

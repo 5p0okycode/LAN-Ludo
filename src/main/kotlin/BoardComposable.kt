@@ -76,6 +76,14 @@ fun LudoBoard(
     modifier: Modifier = Modifier,
 ) {
     val piecesPerPlayer = snapshot.pieces.size / snapshot.players.size.coerceAtLeast(1)
+    val effectPainters = mapOf(
+        EFFECTS.PLUS_ONE to painterResource("effect Squares/Plus1.png"),
+        EFFECTS.PLUS_TWO to painterResource("effect Squares/Plus2.png"),
+        EFFECTS.MULT_TWO to painterResource("effect Squares/Mul.png"),
+        EFFECTS.SHIELD to painterResource("effect Squares/Shield.png"),
+    )
+
+    val safePainter = painterResource("effect Squares/safe zone.png")
 
     BoxWithConstraints(modifier = modifier, contentAlignment = Alignment.Center) {
         val sideDp = minOf(maxWidth, maxHeight)
@@ -120,6 +128,36 @@ fun LudoBoard(
                     size = Size(cell, cell))
                 drawRect(color = Color(0xFFBDBDBD), topLeft = topLeft,
                     size = Size(cell, cell), style = androidx.compose.ui.graphics.drawscope.Stroke(1f))
+            }
+
+
+
+            // Effect art covers the square so the reward is obvious.
+            // A safe square that also holds an effect keeps a blue frame.
+            EFFECT_CELLS.forEach { (index, effect) ->
+                val (col, row) = PATH_15x15[index]
+                val topLeft = Offset(col * cell, row * cell)
+                val painter = effectPainters.getValue(effect)
+                translate(left = topLeft.x, top = topLeft.y) {
+                    with(painter) { draw(size = Size(cell, cell)) }
+                }
+                if (index in snapshot.safeCells) {
+                    drawRect(
+                        color = Color(0xFF1565C0),
+                        topLeft = topLeft,
+                        size = Size(cell, cell),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(cell * 0.1f),
+                    )
+                }
+            }
+
+            snapshot.safeCells.forEach { index ->
+                val (col, row) = PATH_15x15[index]
+                val topLeft = Offset(col * cell, row * cell)
+                val painter = safePainter
+                translate(left = topLeft.x, top = topLeft.y) {
+                    with(painter) { draw(size = Size(cell, cell)) }
+                }
             }
 
             // 3. Pieces, drawn with a slant.
