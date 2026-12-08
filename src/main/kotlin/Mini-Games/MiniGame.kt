@@ -1,3 +1,5 @@
+package `Mini-Games`
+
 import kotlinx.serialization.json.*
 import kotlin.random.Random
 

@@ -1,13 +1,5 @@
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.*
+import `Mini-Games`.MiniGameController
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Window
-import androidx.compose.ui.window.application
 import io.ktor.network.selector.*
 import io.ktor.network.sockets.*
 import io.ktor.utils.io.*
@@ -129,6 +121,8 @@ class GameClient(val host: String, val port: Int) {
                     safeCells = safeCells,
                     safeStays = safeStays,
                     currentRoll = currentRoll,
+                    boardSize = BOARD_SIZE,
+                    effectCells = EFFECT_CELLS
                 )
                 state.value = state.value.copy(inLobby = false, snapshot = snap,
                     turnDeadlineMs = obj["turnDeadlineMs"]?.takeIf { !it.toString().equals("null", true) }?.jsonPrimitive?.long)

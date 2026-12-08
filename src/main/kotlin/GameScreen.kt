@@ -16,9 +16,9 @@ fun GameScreen(client: GameClient, s: RemoteState) {
     val snap = s.snapshot ?: return
     val isMyTurn = snap.currentTurn == client.myId && snap.winner == null
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    Column(Modifier.fillMaxSize().padding(30.dp)) {
         PlayerStrip(snap, client.myId)
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(12.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -32,7 +32,7 @@ fun GameScreen(client: GameClient, s: RemoteState) {
                 } else {
                     Text(
                         "Rolled: ${snap.currentRoll} — tap a green piece",
-                        fontSize = 16.sp,
+                        fontSize = 24.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color(0xFF2E7D32),
                     )
@@ -68,7 +68,7 @@ fun GameScreen(client: GameClient, s: RemoteState) {
 
 @Composable
 private fun PlayerStrip(snap: GameSnapshot, myId: Int) {
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
         snap.players.forEachIndexed { i, p ->
             val online = p.online
             val isTurn = p.id == snap.currentTurn
@@ -81,12 +81,12 @@ private fun PlayerStrip(snap: GameSnapshot, myId: Int) {
                 )
                 Text(
                     p.name + if (p.id == myId) " (you)" else "",
-                    fontSize = 12.sp,
+                    fontSize = 24.sp,
                     fontWeight = if (isTurn) FontWeight.Bold else FontWeight.Normal,
                 )
                 Text(
                     if (online) "online" else "bot/offline",
-                    fontSize = 10.sp,
+                    fontSize = 18.sp,
                     color = if (online) Color(0xFF2E7D32) else Color.Gray,
                 )
             }
@@ -105,5 +105,5 @@ private fun TurnBanner(snap: GameSnapshot, deadlineMs: Long?) {
                 .coerceAtLeast(0L).div(1000).toInt()
         }
     }
-    Text("Turn: ${current.name}   (${remaining}s)", fontSize = 18.sp)
+    Text("Turn: ${current.name}   (${remaining}s)", fontSize = 32.sp)
 }

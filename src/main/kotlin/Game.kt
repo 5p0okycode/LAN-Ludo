@@ -1,3 +1,4 @@
+import `Mini-Games`.MiniGames
 import io.ktor.network.selector.*
 import io.ktor.network.sockets.*
 import io.ktor.utils.io.*
@@ -496,7 +497,7 @@ class Game(private val handicap: HandicapConfig? = null) {
         val i = players.indexOfFirst { it.id == currentTurn }
 
         val snapshotNow = players.associate { it.id to it.pieces }
-        if(currentTurn ==0 ) safe.rotate(snapshotNow)
+        if(currentTurn==players[0].id) safe.rotate(snapshotNow)
         val expired = safe.bumpStays(snapshotNow)
         for ((pid, idx) in expired) {
             val p = players.first { it.id == pid }
@@ -536,6 +537,8 @@ class Game(private val handicap: HandicapConfig? = null) {
                 p.id to p.pieces.indices.map { safe.staysFor(p.id, it) }
             },
             currentRoll = currentRoll,
+            boardSize = BOARD_SIZE,
+            effectCells = EFFECT_CELLS
         )
     }
 

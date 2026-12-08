@@ -1,26 +1,24 @@
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.BlendModeColorFilter
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.loadImageBitmap
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import kotlinx.serialization.json.*
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -28,61 +26,43 @@ private const val GRID = 15
 private const val PIECE_TILT_DEG = 15f
 
 val PATH_15x15: List<Pair<Int, Int>> = listOf(
-    // Bottom arm left column going up (0..4)
     6 to 13, 6 to 12, 6 to 11, 6 to 10, 6 to 9,
-    // Left arm bottom row going left (5..10)
     5 to 8, 4 to 8, 3 to 8, 2 to 8, 1 to 8, 0 to 8,
-    // Left middle (11)
     0 to 7,
-    // Left arm top row going right (12..17) - index 13 is start
     0 to 6, 1 to 6, 2 to 6, 3 to 6, 4 to 6, 5 to 6,
-    // Top arm left column going up (18..23)
     6 to 5, 6 to 4, 6 to 3, 6 to 2, 6 to 1, 6 to 0,
-    // Top middle (24)
     7 to 0,
-    // Top arm right column going down (25..30) - index 26 is start
     8 to 0, 8 to 1, 8 to 2, 8 to 3, 8 to 4, 8 to 5,
-    // Right arm top row going right (31..36)
     9 to 6, 10 to 6, 11 to 6, 12 to 6, 13 to 6, 14 to 6,
-    // Right middle (37)
     14 to 7,
-    // Right arm bottom row going left (38..43) - index 39 is start
     14 to 8, 13 to 8, 12 to 8, 11 to 8, 10 to 8, 9 to 8,
-    // Bottom arm right column going down (44..49)
     8 to 9, 8 to 10, 8 to 11, 8 to 12, 8 to 13, 8 to 14,
-    // Bottom middle + bottom-left corner (50..51)
     7 to 14, 6 to 14,
 )
 
 val PLAYER_COLORS = listOf(
-    Color(0xFFC62828), // red
-    Color(0xFF1565C0), // blue
-    Color(0xFF2E7D32), // green
-    Color(0xFFF9A825), // yellow
-    Color(0xFF6A1B9A), // purple
-    Color(0xFF00838F), // teal
-    Color(0xFFEF6C00), // orange
-    Color(0xFFAD1457), // pink
-    Color(0xFF37474F), // slate
-    Color(0xFF558B2F), // olive
+    Color(0xFFC62828), Color(0xFF1565C0), Color(0xFF2E7D32), Color(0xFFF9A825),
+    Color(0xFF6A1B9A), Color(0xFF00838F), Color(0xFFEF6C00), Color(0xFFAD1457),
+    Color(0xFF37474F), Color(0xFF558B2F),
 )
 
 @Composable
 fun LudoBoard(
     snapshot: GameSnapshot,
     myId: Int,
-    piecePainter: Painter,                       // your image file
+    piecePainter: Painter,
     onPieceTapped: (playerId: Int, pieceIndex: Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val piecesPerPlayer = snapshot.pieces.size / snapshot.players.size.coerceAtLeast(1)
+    val useCross = snapshot.boardSize == 52
+
     val effectPainters = mapOf(
         EFFECTS.PLUS_ONE to painterResource("effect Squares/Plus1.png"),
         EFFECTS.PLUS_TWO to painterResource("effect Squares/Plus2.png"),
         EFFECTS.MULT_TWO to painterResource("effect Squares/Mul.png"),
-        EFFECTS.SHIELD to painterResource("effect Squares/Shield.png"),
+        EFFECTS.SHIELD  to painterResource("effect Squares/Shield.png"),
     )
-
     val safePainter = painterResource("effect Squares/safe zone.png")
 
     BoxWithConstraints(modifier = modifier, contentAlignment = Alignment.Center) {
@@ -90,87 +70,92 @@ fun LudoBoard(
         val side = with(LocalDensity.current) { sideDp.toPx() }
         val cell = side / GRID
 
-        val piecePositions = remember(snapshot, piecesPerPlayer, cell) {
-            computePieceCenters(snapshot, piecesPerPlayer, cell)
+        val piecePositions = remember(snapshot, piecesPerPlayer, cell, side) {
+            computePieceCenters(snapshot, piecesPerPlayer, cell, side)
         }
 
         Canvas(
-            modifier = Modifier.size(sideDp).pointerInput(snapshot, myId, cell) {
+            modifier = Modifier.size(sideDp).pointerInput(snapshot, myId, cell, side) {
                 detectTapGestures { tap ->
-                    val hit = hitTestPiece(tap, snapshot, piecesPerPlayer, piecePositions, myId, cell)
+                    val hit = hitTestPiece(
+                        tap, snapshot, piecesPerPlayer, piecePositions, myId, cell
+                    )
                     if (hit != null) onPieceTapped(hit.first, hit.second)
                 }
             }
         ) {
-            // 1. Base tint for each player's home corner.
-            snapshot.players.take(4).forEachIndexed { i, _ ->
-                val (bx, by) = cornerOrigin(i, cell)
-                drawRect(color = PLAYER_COLORS[i].copy(alpha = 0.15f),
-                    topLeft = Offset(bx, by), size = Size(cell * 6, cell * 6))
-            }
-
-            // 2. Path squares.
-            PATH_15x15.forEachIndexed { i, (col, row) ->
-                val topLeft = Offset(col * cell, row * cell)
-                val isSafe = i in snapshot.safeCells
-                val isEffect = i in EFFECT_CELLS
-                val isFinish = i == BOARD_SIZE - 1
-                val isStart = i == 0
-                val color = when {
-                    isFinish -> Color(0xFFA5D6A7)            // green finish square
-                    isStart -> Color(0xFFC8E6C9)             // light green entry square
-                    isSafe -> Color(0xFF90CAF9)              // blue tint for safe
-                    isEffect -> Color(0xFFFFE082)            // amber tint for effect
-                    i % 2 == 0 -> Color(0xFFF5F5F5)
-                    else -> Color(0xFFFFFFFF)
-                }
-                drawRect(color = color, topLeft = topLeft,
-                    size = Size(cell, cell))
-                drawRect(color = Color(0xFFBDBDBD), topLeft = topLeft,
-                    size = Size(cell, cell), style = androidx.compose.ui.graphics.drawscope.Stroke(1f))
-            }
-
-
-
-            // Effect art covers the square so the reward is obvious.
-            // A safe square that also holds an effect keeps a blue frame.
-            EFFECT_CELLS.forEach { (index, effect) ->
-                val (col, row) = PATH_15x15[index]
-                val topLeft = Offset(col * cell, row * cell)
-                val painter = effectPainters.getValue(effect)
-                translate(left = topLeft.x, top = topLeft.y) {
-                    with(painter) { draw(size = Size(cell, cell)) }
-                }
-                if (index in snapshot.safeCells) {
+            if (useCross) {
+                snapshot.players.take(4).forEachIndexed { i, _ ->
+                    val (bx, by) = cornerOrigin(i, cell)
                     drawRect(
-                        color = Color(0xFF1565C0),
-                        topLeft = topLeft,
-                        size = Size(cell, cell),
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(cell * 0.1f),
+                        color = PLAYER_COLORS[i].copy(alpha = 0.15f),
+                        topLeft = Offset(bx, by),
+                        size = Size(cell * 6, cell * 6),
                     )
                 }
             }
 
-            snapshot.safeCells.forEach { index ->
-                val (col, row) = PATH_15x15[index]
-                val topLeft = Offset(col * cell, row * cell)
-                val painter = safePainter
-                translate(left = topLeft.x, top = topLeft.y) {
-                    with(painter) { draw(size = Size(cell, cell)) }
+            if (useCross) {
+                PATH_15x15.forEachIndexed { i, (col, row) ->
+                    drawCellRect(i, Offset(col * cell, row * cell), snapshot, cell)
+                }
+            } else {
+
+
+                for (i in 0 until snapshot.boardSize) {
+                    drawRingCell(i, cellCenter(i, snapshot.boardSize, cell, side), snapshot, cell)
                 }
             }
 
-            // 3. Pieces, drawn with a slant.
+            // 3. Safe-square overlays.
+            snapshot.safeCells.forEach { index ->
+                val center = cellCenter(index, snapshot.boardSize, cell, side)
+                val s = if (useCross) Size(cell, cell) else Size(cell / 1.1f, cell / 1.1f)
+                translate(left = center.x - s.width / 2f, top = center.y - s.height / 2f) {
+                    with(safePainter) { draw(size = s) }
+                }
+            }
+
+            // 4. Effect overlays.
+            snapshot.effectCells.forEach { (index, effect) ->
+                val center = cellCenter(index, snapshot.boardSize, cell, side)
+                val s = if (useCross) Size(cell, cell) else Size(cell / 1.1f, cell / 1.1f)
+                val topLeft = Offset(center.x - s.width / 2f, center.y - s.height / 2f)
+                val painter = effectPainters.getValue(effect)
+                translate(left = topLeft.x, top = topLeft.y) {
+                    with(painter) { draw(size = s) }
+                }
+                if (index in snapshot.safeCells) {
+                    if (useCross) {
+                        drawRect(
+                            color = Color(0xFF1565C0),
+                            topLeft = topLeft,
+                            size = s,
+                            style = Stroke(cell * 0.1f),
+                        )
+                    } else {
+                        drawCircle(
+                            color = Color(0xFF1565C0),
+                            radius = s.width / 2f,
+                            center = center,
+                            style = Stroke(cell * 0.1f),
+                        )
+                    }
+                }
+            }
+
+            // 5. Pieces, with the 15° slant.
             snapshot.players.forEachIndexed { pIdx, p ->
                 val baseColor = PLAYER_COLORS[pIdx % PLAYER_COLORS.size]
                 val roll = snapshot.currentRoll
                 for (pieceIdx in 0 until piecesPerPlayer) {
-                    val pos = snapshot.pieces[pIdx * piecesPerPlayer + pieceIdx]
-                    val center = piecePositions[pIdx * piecesPerPlayer + pieceIdx]
+                    val flat = pIdx * piecesPerPlayer + pieceIdx
+                    val pos = snapshot.pieces[flat]
+                    val center = piecePositions[flat]
                     val canMove = p.id == myId &&
-                        p.id == snapshot.currentTurn &&
-                        roll != null &&
-                        (if (pos == -1) roll == 6 else pos + roll <= BOARD_SIZE - 1)
+                            p.id == snapshot.currentTurn &&
+                            roll != null &&
+                            (if (pos == -1) roll == 6 else pos + roll <= snapshot.boardSize - 1)
 
                     drawPiece(
                         center = center,
@@ -180,6 +165,7 @@ fun LudoBoard(
                         painter = piecePainter,
                         highlight = p.id == snapshot.currentTurn,
                         movable = canMove,
+                        pIdx
                     )
                 }
             }
@@ -187,12 +173,61 @@ fun LudoBoard(
     }
 }
 
-// ---------- geometry helpers ----------
+// ---------- cell drawing ----------
+
+private fun DrawScope.drawCellRect(
+    i: Int,
+    topLeft: Offset,
+    snapshot: GameSnapshot,
+    cell: Float,
+) {
+    val isSafe   = i in snapshot.safeCells
+    val isEffect = i in snapshot.effectCells
+    val isFinish = i == snapshot.boardSize - 1
+    val isStart  = i in startCellIndices(snapshot)
+    val color = when {
+        isFinish   -> Color(0xFFA5D6A7)
+        isStart    -> Color(0xFFC8E6C9)
+        isSafe     -> Color(0xFF90CAF9)
+        isEffect   -> Color(0xFFFFE082)
+        i % 2 == 0 -> Color(0xFFF5F5F5)
+        else       -> Color(0xFFFFFFFF)
+    }
+    drawRect(color = color, topLeft = topLeft, size = Size(cell, cell))
+    drawRect(color = Color(0xFFBDBDBD), topLeft = topLeft,
+        size = Size(cell, cell), style = Stroke(1f))
+}
+
+private fun DrawScope.drawRingCell(
+    i: Int,
+    center: Offset,
+    snapshot: GameSnapshot,
+    cell: Float,
+) {
+    val isSafe   = i in snapshot.safeCells
+    val isEffect = i in snapshot.effectCells
+    val isFinish = i == snapshot.boardSize - 1
+    val isStart  = i in startCellIndices(snapshot)
+    val color = when {
+        isFinish   -> Color(0xFFA5D6A7)
+        isStart    -> Color(0xFFC8E6C9)
+        isSafe     -> Color(0xFF90CAF9)
+        isEffect   -> Color(0xFFFFE082)
+        i % 2 == 0 -> Color(0xFFF5F5F5)
+        else       -> Color(0xFFFFFFFF)
+    }
+    drawCircle(color = color, radius = cell / 2.2f, center = center)
+    drawCircle(color = Color(0xFFBDBDBD), radius = cell / 2.2f,
+        center = center, style = Stroke(1f))
+}
+
+// ---------- geometry ----------
 
 private fun computePieceCenters(
     snapshot: GameSnapshot,
     piecesPerPlayer: Int,
     cell: Float,
+    side: Float,
 ): List<Offset> {
     val total = snapshot.players.size * piecesPerPlayer
     val byPathCell = mutableMapOf<Int, MutableList<Int>>()
@@ -206,14 +241,14 @@ private fun computePieceCenters(
         val pieceIdx = idx % piecesPerPlayer
         val pos = snapshot.pieces[idx]
         if (pos < 0) {
-            startCellCenter(pIdx, pieceIdx, cell)
+            startCellCenter(pIdx, pieceIdx, cell, snapshot.boardSize, snapshot.players.size, side)
         } else {
-            val base = pathCellCenter(pos, cell)
+            val base = cellCenter(pos, snapshot.boardSize, cell, side)
             val stack = byPathCell[pos]!!
             if (stack.size <= 1) base
             else {
                 val rank = stack.indexOf(idx)
-                val angle = (2.0 * Math.PI * rank) / stack.size
+                val angle = (2.0 * PI * rank) / stack.size
                 val spread = cell * 0.2f
                 Offset(
                     base.x + (cos(angle) * spread).toFloat(),
@@ -229,26 +264,61 @@ private fun pathCellCenter(index: Int, cell: Float): Offset {
     return Offset((col + 0.5f) * cell, (row + 0.5f) * cell)
 }
 
-private fun cornerOrigin(playerIdx: Int, cell: Float): Pair<Float, Float> = when (playerIdx % 4) {
-    0 -> 0f to 9f * cell       // bottom-left (red)
-    1 -> 9f * cell to 9f * cell // bottom-right (blue)
-    2 -> 9f * cell to 0f        // top-right (green)
-    else -> 0f to 0f            // top-left (yellow)
+private fun ringCellCenter(index: Int, n: Int, side: Float): Offset {
+    val r = side * when {
+        n <= 72 -> 0.38f
+        n <= 96 -> 0.40f
+        else    -> 0.42f
+    }
+    val angle = 2.0 * PI * index / n - PI / 2
+    return Offset(
+        side / 2f + (r * cos(angle)).toFloat(),
+        side / 2f + (r * sin(angle)).toFloat(),
+    )
 }
 
-private fun startCellCenter(playerIdx: Int, pieceIdx: Int, cell: Float): Offset {
-    if (playerIdx >= 4) {
-        // Place extra players' waiting pieces neatly inside the center home area.
-        val cx = 6.35f * cell + (pieceIdx % 2) * cell * 1.15f + ((playerIdx - 4) % 2) * cell * 0.45f
-        val cy = 6.35f * cell + (pieceIdx / 2) * cell * 1.15f + ((playerIdx - 4) / 2) * cell * 0.45f
-        return Offset(cx, cy)
-    }
-    val (ox, oy) = cornerOrigin(playerIdx, cell)
-    // 2x2 slot per piece inside the base.
-    val sx = ox + cell * (1.5f + (pieceIdx % 2) * 1.5f)
-    val sy = oy + cell * (1.5f + (pieceIdx / 2) * 1.5f)
-    return Offset(sx, sy)
+private fun cellCenter(index: Int, boardSize: Int, cell: Float, side: Float): Offset =
+    if (boardSize == 52) pathCellCenter(index, cell)
+    else ringCellCenter(index, boardSize, side)
+
+private fun startCellIndices(snapshot: GameSnapshot): Set<Int> {
+    val n = snapshot.players.size.coerceAtLeast(1)
+    return (0 until n).map { (it * snapshot.boardSize) / n }.toSet()
 }
+
+private fun cornerOrigin(playerIdx: Int, cell: Float): Pair<Float, Float> =
+    when (playerIdx % 4) {
+        0 -> 0f to 9f * cell
+        1 -> 9f * cell to 9f * cell
+        2 -> 9f * cell to 0f
+        else -> 0f to 0f
+    }
+
+private fun startCellCenter(
+    playerIdx: Int,
+    pieceIdx: Int,
+    cell: Float,
+    boardSize: Int,
+    playerCount: Int,
+    side: Float,
+): Offset {
+    if (boardSize == 52 && playerIdx < 4) {
+        val (ox, oy) = cornerOrigin(playerIdx, cell)
+        val sx = ox + cell * (1.5f + (pieceIdx % 2) * 1.5f)
+        val sy = oy + cell * (1.5f + (pieceIdx / 2) * 1.5f)
+        return Offset(sx, sy)
+    }
+    // Ring: cluster waiting pieces just outside the start cell.
+    val startIdx = (playerIdx * boardSize) / playerCount
+    val base = ringCellCenter(startIdx, boardSize, side)
+    val outward = base - Offset(side / 2f, side / 2f)
+    val len = outward.getDistance()
+    val unit = if (len == 0f) Offset(0f, 0f) else outward / len
+    val radius = side * 0.06f + pieceIdx * cell * 0.35f
+    return base + unit * radius
+}
+
+// ---------- piece rendering ----------
 
 private fun DrawScope.drawPiece(
     center: Offset,
@@ -258,24 +328,22 @@ private fun DrawScope.drawPiece(
     painter: Painter,
     highlight: Boolean,
     movable: Boolean,
+    PlayerNum: Int
 ) {
     if (movable) {
-        drawCircle(color = Color(0xFF00E676), radius = radius * 1.35f,
+        drawCircle(Color(0xFF00E676), radius = radius * 1.35f,
             center = center, alpha = 0.85f)
     } else if (highlight) {
-        drawCircle(color = Color(0xFFFFEB3B), radius = radius * 1.25f,
+        drawCircle(Color(0xFFFFEB3B), radius = radius * 1.25f,
             center = center, alpha = 0.55f)
     }
-    // Tint disc so pieces of different players are distinguishable even
-    // if the sprite itself is monochrome.
     drawCircle(color = tint, radius = radius, center = center)
-
-    // Apply the slant with a rotation transform.
     rotate(degrees = tiltDeg, pivot = center) {
         translate(left = center.x - radius, top = center.y - radius) {
-            with(painter) {
-                draw(size = Size(radius * 2f, radius * 2f))
-            }
+            with(painter) { draw(size = Size(radius * 2f, radius * 2f), colorFilter = BlendModeColorFilter(
+                PLAYER_COLORS[PlayerNum],
+                BlendMode.Overlay
+            )) }
         }
     }
 }
@@ -297,7 +365,7 @@ private fun hitTestPiece(
             if ((tap - c).getDistance() < cell * 0.5f) {
                 val pos = snapshot.pieces[idx]
                 val movable = p.id == myId && roll != null &&
-                    (if (pos == -1) roll == 6 else pos + roll <= BOARD_SIZE - 1)
+                        (if (pos == -1) roll == 6 else pos + roll <= snapshot.boardSize - 1)
                 candidates += Triple(p.id, i, movable)
             }
         }
