@@ -12,7 +12,23 @@ import kotlin.random.Random
 import java.util.concurrent.CopyOnWriteArrayList
 
 const val BOARD_SIZE = 52
-const val TURN_TIMEOUT_MS = 60_000L
+// Time to roll (and pick a piece) before the server plays the turn automatically.
+const val TURN_TIMEOUT_SINGLE_MS = 60_000L // single player: you only keep bots waiting
+const val TURN_TIMEOUT_ONLINE_MS = 30_000L // online: other people are waiting
+// Overridable for tests: -Dludo.turnTimeoutMs=5000
+private val TURN_TIMEOUT_OVERRIDE = System.getProperty("ludo.turnTimeoutMs")?.toLongOrNull()
+const val CLIENT_SILENCE_MS = 60_000L // no message for this long = disconnected
+const val MAX_MISSED_TURNS = 3 // after this many timeouts in a row a player counts as away
+const val MAX_SEATS = 4 // the cross board only has four home corners
+
+// Pacing, so people can follow what happens.
+const val BOT_TURN_DELAY_MS = 1_200L // a bot "is rolling" this long before its roll
+const val BOT_MOVE_DELAY_MS = 1_500L // a roll stays visible this long before anything moves
+
+val BOT_NAMES = listOf(
+    "Lena", "Jonas", "Mia", "Lukas", "Emma", "Finn", "Hannah", "Paul",
+    "Sophie", "Felix", "Marie", "Leon", "Clara", "Max", "Ida", "Noah",
+)
 
 // Piece positions are 0..BOARD_SIZE-1 on the path, -1 at start.
 // "Home" / final position is BOARD_SIZE - 1 for simplicity here; adjust
@@ -49,8 +65,13 @@ class Game(private val handicap: HandicapConfig? = null) {
 
     // ---- lobby / players ----
     val players = CopyOnWriteArrayList<Player>()
-    private var phase = Phase.LOBBY
-    private var selectedPlayerCount = 4
+    @Volatile private var phase = Phase.LOBBY
+    private var humanSlots = MAX_SEATS // real players allowed to join
+    private var botCount = 0           // seats filled by bots at start
+    private val selectedPlayerCount get() = humanSlots + botCount
+    /** Online games (more than one real player) give less time per turn. */
+    private val turnTimeoutMs
+        get() = TURN_TIMEOUT_OVERRIDE ?: if (humanSlots > 1) TURN_TIMEOUT_ONLINE_MS else TURN_TIMEOUT_SINGLE_MS
     private var hostId = -1
 
     // ---- turn state ----
@@ -59,6 +80,8 @@ class Game(private val handicap: HandicapConfig? = null) {
     private var winner: Int? = null
     private var turnStartedAt = 0L
     @Volatile private var currentRoll: Int? = null
+    // The watchdog has taken over the current turn because time ran out.
+    @Volatile private var timeoutTurn = false
 
 
     // ---- safe squares ----
@@ -72,8 +95,26 @@ class Game(private val handicap: HandicapConfig? = null) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val turnMutex = Mutex()
 
-    fun setPlayerCount(n: Int) { selectedPlayerCount = n.coerceIn(2, 10) }
+    /** Host setting: [humans] real players may join, [bots] extra seats go to bots. */
+    fun configure(humans: Int, bots: Int) {
+        humanSlots = humans.coerceIn(1, MAX_SEATS)
+        botCount = bots.coerceIn(0, MAX_SEATS - humanSlots)
+    }
+
+    /** Older API: total seat count; seats beyond the real-player slots become bots. */
+    fun setPlayerCount(n: Int) {
+        val total = n.coerceIn(2, MAX_SEATS)
+        humanSlots = minOf(humanSlots, total)
+        botCount = total - humanSlots
+    }
     fun setHost(id: Int) { hostId = id }
+
+    /** Stops the server: closes the listening socket and every connection. */
+    fun stop() {
+        scope.cancel()
+        serverJob?.cancel()
+    }
+    private var serverJob: Job? = null
 
     // ------------------------------------------------------------------
     // Server bootstrap
@@ -82,6 +123,7 @@ class Game(private val handicap: HandicapConfig? = null) {
         port: Int = 9002,
         ready: CompletableDeferred<Unit>? = null,
     ) = coroutineScope {
+        serverJob = coroutineContext[Job]
         val selector = SelectorManager(Dispatchers.IO)
         val server = try {
             aSocket(selector).tcp().bind("0.0.0.0", port) {
@@ -95,9 +137,14 @@ class Game(private val handicap: HandicapConfig? = null) {
         launch { dispatcher() }
         launch { watchdog() }
         launch { heartbeat() }
-        while (true) {
-            val socket = server.accept()
-            launch { handleConnection(socket) }
+        try {
+            while (true) {
+                val socket = server.accept()
+                launch { handleConnection(socket) }
+            }
+        } finally {
+            runCatching { server.close() }
+            runCatching { selector.close() }
         }
     }
 
@@ -120,6 +167,19 @@ class Game(private val handicap: HandicapConfig? = null) {
                     "join" -> {
                         val id = obj["id"]!!.jsonPrimitive.int
                         if (handle == null) {
+                            // Only a known player may (re)join a running game,
+                            // and the lobby takes no more than humanSlots people.
+                            val known = players.any { it.id == id }
+                            val reason = when {
+                                known -> null
+                                phase != Phase.LOBBY -> "The game has already started."
+                                players.size >= humanSlots -> "The lobby is full ($humanSlots real players)."
+                                else -> null
+                            }
+                            if (reason != null) {
+                                write.writeStringUtf8(Msg.error(reason))
+                                break
+                            }
                             handle = ClientHandle(id, write)
                             clients.add(handle)
                         }
@@ -134,10 +194,20 @@ class Game(private val handicap: HandicapConfig? = null) {
                     "pong" -> { /* lastSeenMs already bumped above */ }
                     "roll" -> handle?.let { incoming.send(it.playerId to obj) }
                     "move" -> handle?.let { incoming.send(it.playerId to obj) }
+                    "back" -> handle?.let { incoming.send(it.playerId to obj) }
+                    "setColor" -> handle?.let { incoming.send(it.playerId to obj) }
                     "minigame" -> handle?.let { miniGameInputs.send(it.playerId to obj) }
                     "setPlayerCount" -> {
                         if (handle?.playerId == hostId && phase == Phase.LOBBY) {
                             setPlayerCount(obj["count"]!!.jsonPrimitive.int)
+                            broadcastLobby()
+                        }
+                    }
+                    "configure" -> {
+                        if (handle?.playerId == hostId && phase == Phase.LOBBY) {
+                            // Never configure fewer slots than people already waiting.
+                            val humans = maxOf(obj["humans"]!!.jsonPrimitive.int, players.size)
+                            configure(humans, obj["bots"]!!.jsonPrimitive.int)
                             broadcastLobby()
                         }
                     }
@@ -147,6 +217,7 @@ class Game(private val handicap: HandicapConfig? = null) {
                 }
             }
         } finally {
+            runCatching { socket.close() }
             handle?.let {
                 clients.remove(it)
                 players.find { p -> p.id == it.playerId }?.online = false
@@ -160,8 +231,8 @@ class Game(private val handicap: HandicapConfig? = null) {
     // Lobby
     // ------------------------------------------------------------------
     private suspend fun broadcastLobby() {
-        val lobbyPlayers = players.map { LobbyPlayer(it.id, it.name, it.online) }
-        val msg = Msg.lobbyUpdate(lobbyPlayers, hostId, selectedPlayerCount)
+        val lobbyPlayers = players.map { LobbyPlayer(it.id, it.name, it.online, it.away, it.color) }
+        val msg = Msg.lobbyUpdate(lobbyPlayers, hostId, selectedPlayerCount, humanSlots, botCount)
         clients.forEach { runCatching { it.send(msg) } }
     }
 
@@ -170,15 +241,26 @@ class Game(private val handicap: HandicapConfig? = null) {
         // Put every participant online BEFORE adding offline bots.
         players.forEach { it.online = true }
 
-        if (players.size < selectedPlayerCount) {
-            for (i in 1..selectedPlayerCount-1) {
-                players.add(Player(-100 - i, "Bot $i", 4).apply { online = false })
-            }
-        } else {
-            if (players.size !in 2..10) return
-            if (players.size > selectedPlayerCount) {
-                players.subList(selectedPlayerCount, players.size).clear()
-            }
+        // With bots enabled, every free seat (unused real-player slots too) is
+        // filled up to the chosen total. Without bots only the humans play.
+        val seats = if (botCount > 0) selectedPlayerCount else players.size
+        if (players.size > seats) players.subList(seats, players.size).clear()
+        // Bots get random German names and random colours that no human is using.
+        val taken = players.map { it.name }.toSet()
+        val names = BOT_NAMES.filter { it !in taken }.shuffled(rng).iterator()
+        val colors = (PLAYER_COLORS.indices - players.map { it.color }.toSet()).shuffled(rng).iterator()
+        var botNo = 1
+        while (players.size < seats) {
+            val botName = if (names.hasNext()) names.next() else "Bot $botNo"
+            players.add(Player(-100 - botNo, botName, 4).apply {
+                online = false
+                color = if (colors.hasNext()) colors.next() else -1
+            })
+            botNo++
+        }
+        if (players.size < 2) {
+            broadcastSystem("Need at least 2 players to start.")
+            return
         }
 
         safe = SafeSquareManager(
@@ -208,10 +290,20 @@ class Game(private val handicap: HandicapConfig? = null) {
                 "join" -> {
                     val name = obj["name"]!!.jsonPrimitive.content
                     if (hostId == -1) hostId = pid
-                    if (players.none { it.id == pid }) {
-                        players.add(Player(pid, name, 4))
+                    if (phase == Phase.LOBBY && players.none { it.id == pid }) {
+                        val wanted = obj["color"]?.jsonPrimitive?.intOrNull ?: -1
+                        players.add(Player(pid, name, 4).apply { color = freeColor(wanted, pid) })
                     }
                     if (phase == Phase.LOBBY) broadcastLobby()
+                }
+                "setColor" -> if (phase == Phase.LOBBY) {
+                    val wanted = obj["color"]?.jsonPrimitive?.intOrNull ?: -1
+                    val p = players.firstOrNull { it.id == pid }
+                    // Only a colour nobody else has; otherwise keep the current one.
+                    if (p != null && wanted in PLAYER_COLORS.indices && players.none { it.id != pid && it.color == wanted }) {
+                        p.color = wanted
+                    }
+                    broadcastLobby()
                 }
                 "roll" -> if (phase == Phase.PLAYING) {
                     scope.launch { handleRoll(pid) }
@@ -219,6 +311,9 @@ class Game(private val handicap: HandicapConfig? = null) {
                 "move" -> if (phase == Phase.PLAYING) {
                     val pieceIndex = obj["pieceIndex"]!!.jsonPrimitive.int
                     scope.launch { handleMove(pid, pieceIndex) }
+                }
+                "back" -> if (phase == Phase.PLAYING) {
+                    scope.launch { handleBack(pid) }
                 }
             }
         }
@@ -234,15 +329,22 @@ class Game(private val handicap: HandicapConfig? = null) {
             val now = System.currentTimeMillis()
             val cur = players.firstOrNull { it.id == currentTurn } ?: continue
 
-            if (cur.online && now - turnStartedAt > TURN_TIMEOUT_MS) {
-                cur.online = false
-                broadcastSystem("${cur.name} timed out — marked offline.")
+            // Time ran out: play this one turn for them; the game goes on.
+            // After MAX_MISSED_TURNS in a row they count as away.
+            if (cur.online && !cur.away && !timeoutTurn && now - turnStartedAt > turnTimeoutMs) {
+                timeoutTurn = true
+                cur.missedTurns++
+                if (cur.missedTurns >= MAX_MISSED_TURNS) cur.away = true
+                broadcastSystem(
+                    "${cur.name} hat nicht rechtzeitig gewürfelt – automatischer Zug " +
+                        "(${cur.missedTurns.coerceAtMost(MAX_MISSED_TURNS)}/$MAX_MISSED_TURNS)."
+                )
                 broadcastState()
-                autoPlayFor(cur)
+                scope.launch { autoPlayFor(cur) }
             }
 
             clients.forEach { c ->
-                if (now - c.lastSeenMs > TURN_TIMEOUT_MS) {
+                if (now - c.lastSeenMs > CLIENT_SILENCE_MS) {
                     players.find { it.id == c.playerId }?.let { p ->
                         if (p.online) {
                             p.online = false
@@ -265,7 +367,14 @@ class Game(private val handicap: HandicapConfig? = null) {
 
     private suspend fun autoPlayFor(p: Player) = turnMutex.withLock {
         if (phase != Phase.PLAYING || currentTurn != p.id) return@withLock
-        val roll = effectiveRoll(p, rollDice(p))
+        // A human who came back in the meantime plays their own turn.
+        if (p.online && !p.away && !timeoutTurn) return@withLock
+        // If they had already rolled, keep that roll.
+        val roll = currentRoll ?: run {
+            val base = rollDice(p)
+            effectiveRoll(p, base).also { broadcastRoll(p, base, it) }
+        }
+        delay(BOT_MOVE_DELAY_MS) // let everyone see the roll before the piece jumps
         val legal = p.pieces.indices.filter { isLegalMove(p, it, roll) }
         if (legal.isNotEmpty()) {
             val pieceIndex = legal.random(rng)
@@ -296,14 +405,18 @@ class Game(private val handicap: HandicapConfig? = null) {
     // Roll & Move handling
     // ------------------------------------------------------------------
     private suspend fun handleRoll(pid: Int) = turnMutex.withLock {
-        if (phase != Phase.PLAYING || pid != currentTurn || currentRoll != null) return@withLock
+        if (phase != Phase.PLAYING || pid != currentTurn || currentRoll != null || timeoutTurn) return@withLock
         val p = players.firstOrNull { it.id == pid } ?: return@withLock
         if (!p.online) return@withLock
+        markActive(p)
 
-        val roll = effectiveRoll(p, rollDice(p))
+        val base = rollDice(p)
+        val roll = effectiveRoll(p, base)
+        broadcastRoll(p, base, roll)
         val legal = p.pieces.indices.filter { isLegalMove(p, it, roll) }
         if (legal.isEmpty()) {
             broadcastSystem("${p.name} rolled $roll — no legal moves.")
+            delay(BOT_MOVE_DELAY_MS) // keep the roll visible before the next turn starts
             tickEffects(p)
             advanceTurn()
             broadcastState()
@@ -318,7 +431,8 @@ class Game(private val handicap: HandicapConfig? = null) {
         if (phase != Phase.PLAYING) return@withLock
         if (pid != currentTurn) return@withLock
         val p = players.first { it.id == pid }
-        if (!p.online) return@withLock
+        if (!p.online || timeoutTurn) return@withLock
+        markActive(p)
 
         val roll = currentRoll ?: effectiveRoll(p, rollDice(p))
         if (!isLegalMove(p, pieceIndex, roll)) {
@@ -345,6 +459,31 @@ class Game(private val handicap: HandicapConfig? = null) {
         tickEffects(p)
         currentRoll = null
         advanceTurn()
+        broadcastState()
+    }
+
+    /** [wanted] if nobody else has that colour, otherwise the first free one. */
+    private fun freeColor(wanted: Int, forId: Int): Int {
+        val used = players.filter { it.id != forId }.map { it.color }.toSet()
+        if (wanted in PLAYER_COLORS.indices && wanted !in used) return wanted
+        return PLAYER_COLORS.indices.firstOrNull { it !in used } ?: -1
+    }
+
+    /** The player acted themselves: the missed-turn streak is over. */
+    private fun markActive(p: Player) {
+        p.missedTurns = 0
+        p.away = false
+    }
+
+    /** "Bist du noch da?" answered with yes. */
+    private suspend fun handleBack(pid: Int) = turnMutex.withLock {
+        val p = players.firstOrNull { it.id == pid } ?: return@withLock
+        if (!p.away && p.missedTurns == 0) return@withLock
+        markActive(p)
+        p.online = true
+        // If the game was waiting on them, their turn starts now with a fresh timer.
+        if (currentTurn == pid && !timeoutTurn) turnStartedAt = System.currentTimeMillis()
+        broadcastSystem("${p.name} ist wieder da.")
         broadcastState()
     }
 
@@ -507,18 +646,25 @@ class Game(private val handicap: HandicapConfig? = null) {
 
         val next = players[(i + 1).mod(players.size)]
         currentTurn = next.id
+        timeoutTurn = false
         turnStartedAt = System.currentTimeMillis()
         if (i == players.lastIndex) round++
-        if (!next.online) {
+        // An away player is played for while other people are still playing.
+        // If nobody else is (single player), the game waits for their answer.
+        val othersActive = players.any { it.id != next.id && it.online && !it.away }
+        if (!next.online || (next.away && othersActive)) {
             scope.launch {
-                delay(500)
+                delay(BOT_TURN_DELAY_MS)
                 autoPlayFor(next)
             }
         }
     }
 
-    private fun turnDeadline(): Long? =
-        if (phase == Phase.PLAYING) turnStartedAt + TURN_TIMEOUT_MS else null
+    private fun turnDeadline(): Long? {
+        if (phase != Phase.PLAYING || timeoutTurn) return null
+        val cur = players.firstOrNull { it.id == currentTurn } ?: return null
+        return if (cur.online && !cur.away) turnStartedAt + turnTimeoutMs else null
+    }
 
     private fun snapshot(): GameSnapshot {
         val finished = players.filter { p -> p.pieces.all { it == BOARD_SIZE - 1 } }
@@ -530,7 +676,7 @@ class Game(private val handicap: HandicapConfig? = null) {
             currentTurn = currentTurn,
             round = round,
             pieces = players.flatMap { it.pieces.toList() },
-            players = players.map { LobbyPlayer(it.id, it.name, it.online) },
+            players = players.map { LobbyPlayer(it.id, it.name, it.online, it.away, it.color) },
             winner = winner,
             safeCells = safe.safeCells.toList(),
             safeStays = players.associate { p ->
@@ -544,6 +690,12 @@ class Game(private val handicap: HandicapConfig? = null) {
 
     private suspend fun broadcastState() {
         val msg = Msg.state(snapshot(), turnDeadline())
+        clients.forEach { runCatching { it.send(msg) } }
+    }
+
+    /** Tells every client who rolled what, so they can show it for a moment. */
+    private suspend fun broadcastRoll(p: Player, base: Int, value: Int) {
+        val msg = Msg.rolled(p.id, p.name, base, value)
         clients.forEach { runCatching { it.send(msg) } }
     }
 

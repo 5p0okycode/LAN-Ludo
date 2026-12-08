@@ -7,19 +7,25 @@ import kotlinx.serialization.json.*
  * Types are discriminated by the "type" field.
  *
  * Client -> Server:
- *   join          {id, name}
+ *   join          {id, name, color}  color = wished index into PLAYER_COLORS
+ *   setColor      {color}            (lobby phase) pick another free colour
  *   setPlayerCount{count}            (host only, lobby phase)
+ *   configure     {humans, bots}     (host only, lobby phase)
+ *                                    humans = real players allowed to join,
+ *                                    bots   = seats filled by bots at start
  *   startGame     {}                 (host only, lobby phase)
  *   move          {playerId, pieceIndex}
  *   minigame      {playerId, payload}  payload is game-specific JSON
+ *   back          {}                 "I'm still here" after missing turns
  *   ping          {}
  *   pong          {}
  *
  * Server -> Client:
- *   lobby         {hostId, maxPlayers, players:[{id,name,online}]}
+ *   lobby         {hostId, maxPlayers, humanSlots, bots, players:[{id,name,online,away,color}]}
  *   state         {currentTurn, round, winner, pieces, players,
  *                  turnDeadlineMs, safeCells, safeStays}
  *   minigame      {game, stage, ...game-specific fields...}
+ *   rolled        {playerId, name, base, value}  base = die face, value = after effects
  *   system        {text}
  *   error         {reason}
  *   ping / pong   {}
@@ -30,12 +36,20 @@ object Msg {
 
     // ---------- Client -> Server ----------
 
-    fun join(id: Int, name: String): String = buildJsonObject {
-        put(TYPE, "join"); put("id", id); put("name", name)
+    fun join(id: Int, name: String, color: Int = -1): String = buildJsonObject {
+        put(TYPE, "join"); put("id", id); put("name", name); put("color", color)
+    }.toLine()
+
+    fun setColor(color: Int): String = buildJsonObject {
+        put(TYPE, "setColor"); put("color", color)
     }.toLine()
 
     fun setPlayerCount(count: Int): String = buildJsonObject {
         put(TYPE, "setPlayerCount"); put("count", count)
+    }.toLine()
+
+    fun configure(humans: Int, bots: Int): String = buildJsonObject {
+        put(TYPE, "configure"); put("humans", humans); put("bots", bots)
     }.toLine()
 
     fun startGame(): String = buildJsonObject {
@@ -65,16 +79,26 @@ object Msg {
         put(TYPE, "minigame"); put("playerId", playerId); put("choice", choice)
     }.toLine()
 
+    fun back(): String = buildJsonObject { put(TYPE, "back") }.toLine()
+
     fun ping(): String = buildJsonObject { put(TYPE, "ping") }.toLine()
     fun pong(): String = buildJsonObject { put(TYPE, "pong") }.toLine()
 
     // ---------- Server -> Client ----------
 
-    fun lobbyUpdate(players: List<LobbyPlayer>, hostId: Int, maxPlayers: Int): String =
+    fun lobbyUpdate(
+        players: List<LobbyPlayer>,
+        hostId: Int,
+        maxPlayers: Int,
+        humanSlots: Int,
+        bots: Int,
+    ): String =
         buildJsonObject {
             put(TYPE, "lobby")
             put("hostId", hostId)
             put("maxPlayers", maxPlayers)
+            put("humanSlots", humanSlots)
+            put("bots", bots)
             put("players", JsonArray(players.map { it.toJson() }))
         }.toLine()
 
@@ -82,11 +106,13 @@ object Msg {
         put(TYPE, "state")
         put("currentTurn", snap.currentTurn)
         put("round", snap.round)
-        snap.winner?.let { put("winner", it) } ?: put("winner", JsonNull)
-        snap.currentRoll?.let { put("currentRoll", it) } ?: put("currentRoll", JsonNull)
+        // Note: put() returns the *previous* value (null here), so the old
+        // `x?.let { put(..) } ?: put(.., JsonNull)` always overwrote x with null.
+        put("winner", snap.winner?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("currentRoll", snap.currentRoll?.let { JsonPrimitive(it) } ?: JsonNull)
         put("pieces", JsonArray(snap.pieces.map { JsonPrimitive(it) }))
         put("players", JsonArray(snap.players.map { it.toJson() }))
-        turnDeadlineMs?.let { put("turnDeadlineMs", it) } ?: put("turnDeadlineMs", JsonNull)
+        put("turnDeadlineMs", turnDeadlineMs?.let { JsonPrimitive(it) } ?: JsonNull)
         put("safeCells", JsonArray(snap.safeCells.map { JsonPrimitive(it) }))
         put("safeStays", buildJsonObject {
             snap.safeStays.forEach { (pid, counts) ->
@@ -108,6 +134,11 @@ object Msg {
             body()
         }.toLine()
 
+    fun rolled(playerId: Int, name: String, base: Int, value: Int): String = buildJsonObject {
+        put(TYPE, "rolled"); put("playerId", playerId); put("name", name)
+        put("base", base); put("value", value)
+    }.toLine()
+
     fun system(text: String): String = buildJsonObject {
         put(TYPE, "system"); put("text", text)
     }.toLine()
@@ -121,6 +152,6 @@ object Msg {
     private fun JsonObject.toLine(): String = toString() + "\n"
 
     private fun LobbyPlayer.toJson(): JsonObject = buildJsonObject {
-        put("id", id); put("name", name); put("online", online)
+        put("id", id); put("name", name); put("online", online); put("away", away); put("color", color)
     }
 }

@@ -43,8 +43,17 @@ val PATH_15x15: List<Pair<Int, Int>> = listOf(
 val PLAYER_COLORS = listOf(
     Color(0xFFC62828), Color(0xFF1565C0), Color(0xFF2E7D32), Color(0xFFF9A825),
     Color(0xFF6A1B9A), Color(0xFF00838F), Color(0xFFEF6C00), Color(0xFFAD1457),
-    Color(0xFF37474F), Color(0xFF558B2F),
+    Color(0xFF37474F), Color(0xFFF48FB1),
 )
+
+/** German names for PLAYER_COLORS, same order (for the colour picker). */
+val PLAYER_COLOR_NAMES = listOf(
+    "Rot", "Blau", "Grün", "Gelb", "Lila", "Türkis", "Orange", "Pink", "Grau", "Hellrosa",
+)
+
+/** The player's chosen colour; falls back to the seat colour if none was chosen. */
+fun playerColor(p: LobbyPlayer, seat: Int): Color =
+    PLAYER_COLORS.getOrNull(p.color) ?: PLAYER_COLORS[seat % PLAYER_COLORS.size]
 
 @Composable
 fun LudoBoard(
@@ -85,10 +94,10 @@ fun LudoBoard(
             }
         ) {
             if (useCross) {
-                snapshot.players.take(4).forEachIndexed { i, _ ->
+                snapshot.players.take(4).forEachIndexed { i, p ->
                     val (bx, by) = cornerOrigin(i, cell)
                     drawRect(
-                        color = PLAYER_COLORS[i].copy(alpha = 0.15f),
+                        color = playerColor(p, i).copy(alpha = 0.15f),
                         topLeft = Offset(bx, by),
                         size = Size(cell * 6, cell * 6),
                     )
@@ -146,7 +155,7 @@ fun LudoBoard(
 
             // 5. Pieces, with the 15° slant.
             snapshot.players.forEachIndexed { pIdx, p ->
-                val baseColor = PLAYER_COLORS[pIdx % PLAYER_COLORS.size]
+                val baseColor = playerColor(p, pIdx)
                 val roll = snapshot.currentRoll
                 for (pieceIdx in 0 until piecesPerPlayer) {
                     val flat = pIdx * piecesPerPlayer + pieceIdx
@@ -341,7 +350,7 @@ private fun DrawScope.drawPiece(
     rotate(degrees = tiltDeg, pivot = center) {
         translate(left = center.x - radius, top = center.y - radius) {
             with(painter) { draw(size = Size(radius * 2f, radius * 2f), colorFilter = BlendModeColorFilter(
-                PLAYER_COLORS[PlayerNum],
+                tint,
                 BlendMode.Overlay
             )) }
         }
