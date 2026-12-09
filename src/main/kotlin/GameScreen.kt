@@ -48,15 +48,14 @@ fun GameScreen(client: GameClient, s: RemoteState) {
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentAlignment = Alignment.Center,
         ) {
-            LudoBoard(
+            LudoBoardRouter(
                 snapshot = snap,
                 myId = client.myId,
                 piecePainter = painterResource("Player.webp"),
                 onPieceTapped = { pid, idx ->
                     if (pid == client.myId && pid == snap.currentTurn) client.sendMove(idx)
                 },
-                modifier = Modifier.fillMaxSize(),
-            )
+                modifier = Modifier.fillMaxSize(),)
         }
         if (snap.winner != null) {
             Spacer(Modifier.height(12.dp))
