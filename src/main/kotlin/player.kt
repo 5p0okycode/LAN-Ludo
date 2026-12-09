@@ -16,6 +16,12 @@ class Player(val id: Int, val name: String, val piecesPerPlayer: Int = 4) {
     var online: Boolean = true
     var effects: MutableList<Pair<EFFECTS, Int>> = mutableListOf()
     var points: Int = 0
+    /** Turns in a row the server had to play for this human because time ran out. */
+    var missedTurns: Int = 0
+    /** Missed too many turns in a row; the client asks "Bist du noch da?". */
+    var away: Boolean = false
+    /** Index into PLAYER_COLORS; unique per game. */
+    var color: Int = -1
 }
 
 

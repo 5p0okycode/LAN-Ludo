@@ -12,4 +12,4 @@ plugins {
 }
 
 rootProject.name = "LAN-Ludo"
-include("app")
+// include("app")  -- no app module exists; sources live in src/
