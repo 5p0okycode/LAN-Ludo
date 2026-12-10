@@ -3,6 +3,7 @@ enum class EFFECTS(val label: String) {
     PLUS_TWO("+2"),
     MULT_TWO("x2"),
     SHIELD("Shield"),
+    FALLLOCH("Fallloch"),
 }
 
 data class HandicapConfig(
