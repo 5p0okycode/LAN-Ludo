@@ -77,6 +77,7 @@ fun LudoBoard(
         EFFECTS.PLUS_TWO to painterResource("effect Squares/Plus2.png"),
         EFFECTS.MULT_TWO to painterResource("effect Squares/Mul.png"),
         EFFECTS.SHIELD  to painterResource("effect Squares/Shield.png"),
+        EFFECTS.FALLLOCH to painterResource("effect Squares/Fallloch.svg"),
     )
     val safePainter = painterResource("effect Squares/safe zone.png")
 
@@ -421,6 +422,7 @@ fun RingLudoBoard(
         EFFECTS.PLUS_TWO to painterResource("effect Squares/Plus2.png"),
         EFFECTS.MULT_TWO to painterResource("effect Squares/Mul.png"),
         EFFECTS.SHIELD  to painterResource("effect Squares/Shield.png"),
+        EFFECTS.FALLLOCH to painterResource("effect Squares/Fallloch.svg"),
     )
     val safePainter = painterResource("effect Squares/safe zone.png")
 

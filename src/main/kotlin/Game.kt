@@ -19,10 +19,14 @@ const val TURN_TIMEOUT_MS = 60_000L
 // if your board uses a separate home column.
 val START_CELLS = setOf(0, 13, 26, 39)
 
-// One effect per marked path cell. The board draws that effect's icon,
-// and landing on the cell grants it.
+// Landet eine Figur im Fallloch, geht sie fünf Felder zurück.
+private const val FALLLOCH_FELD = 12
+private const val FALLLOCH_SCHRITTE = 5
+
+// Jedes Sonderfeld hat ein Symbol. Sein Effekt wird beim Landen ausgelöst.
 val EFFECT_CELLS: Map<Int, EFFECTS> = mapOf(
     5 to EFFECTS.PLUS_ONE,
+    FALLLOCH_FELD to EFFECTS.FALLLOCH,
     18 to EFFECTS.PLUS_TWO,
     31 to EFFECTS.MULT_TWO,
     44 to EFFECTS.SHIELD,
@@ -185,7 +189,7 @@ class Game(private val handicap: HandicapConfig? = null) {
             boardSize = BOARD_SIZE,
             count = players.size,
             rng = rng,
-            excluded = START_CELLS,
+            excluded = START_CELLS + FALLLOCH_FELD,
         )
         safe.initialise()
 
@@ -272,7 +276,7 @@ class Game(private val handicap: HandicapConfig? = null) {
             applyMove(p, pieceIndex, roll)
             broadcastSystem("${p.name} rolled $roll and moved piece ${pieceIndex + 1}.")
 
-            val dest = p.pieces[pieceIndex]
+            val dest = falllochAnwenden(p, pieceIndex)
             if (dest in 0 until BOARD_SIZE - 1 && dest !in safe.safeCells) {
                 findCollision(dest, exclude = p.id)?.let { (otherId, otherPieceIdx) ->
                     val other = players.first { it.id == otherId }
@@ -328,7 +332,7 @@ class Game(private val handicap: HandicapConfig? = null) {
         applyMove(p, pieceIndex, roll)
         broadcastSystem("${p.name} moved piece ${pieceIndex + 1} by $roll.")
 
-        val dest = p.pieces[pieceIndex]
+        val dest = falllochAnwenden(p, pieceIndex)
 
         if (dest in 0 until BOARD_SIZE - 1 && dest !in safe.safeCells) {
             findCollision(dest, exclude = pid)?.let { (otherId, otherPieceIdx) ->
@@ -348,8 +352,22 @@ class Game(private val handicap: HandicapConfig? = null) {
         broadcastState()
     }
 
+    private suspend fun falllochAnwenden(spieler: Player, figurIndex: Int): Int {
+        val landefeld = spieler.pieces[figurIndex]
+        if (EFFECT_CELLS[landefeld] != EFFECTS.FALLLOCH) return landefeld
+
+        val zielfeld = landefeld - FALLLOCH_SCHRITTE
+        spieler.pieces[figurIndex] = zielfeld
+        broadcastSystem(
+            "Fallloch! Figur ${figurIndex + 1} von ${spieler.name} geht " +
+                "von Feld $landefeld auf Feld $zielfeld zurück."
+        )
+        return zielfeld
+    }
+
     private suspend fun handleEffect(p: Player, cell: Int) {
         val effect = EFFECT_CELLS[cell] ?: return
+        if (effect == EFFECTS.FALLLOCH) return
         p.effects.add(effect to 2)
         broadcastSystem("${p.name} landed on the ${effect.label} square!")
     }
@@ -376,7 +394,7 @@ class Game(private val handicap: HandicapConfig? = null) {
                 EFFECTS.MULT_TWO -> mult *= 2
                 EFFECTS.PLUS_ONE -> add += 1
                 EFFECTS.PLUS_TWO -> add += 2
-                EFFECTS.SHIELD   -> { /* no roll effect */ }
+                EFFECTS.SHIELD, EFFECTS.FALLLOCH -> Unit
             }
         }
         return base * mult + add
