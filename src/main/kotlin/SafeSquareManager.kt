@@ -37,8 +37,9 @@ class SafeSquareManager(
     }
 
     /**
-     * Called once per turn (after that turn's move resolves). Pinned
-     * squares are kept; the rest are reshuffled into new random cells.
+     * Called once per round (after everyone moves).
+     * Pinned squares are kept; the rest are reshuffled into new random cells.
+     * updates count of how long piece stayed on safe square
      */
     fun rotate(snapshot: Map<Int, IntArray>) {
         val occupiedSafe = snapshot.values
@@ -60,19 +61,28 @@ class SafeSquareManager(
     }
 
     /**
-     * Increments per-piece counters. Returns any (playerId, pieceIndex)
-     * that just hit 3 consecutive owner-turns on a safe square.
+     * Increments per-piece counters for [activePlayerId] (or all players if null).
+     * Returns any (playerId, pieceIndex) that just hit 3 consecutive owner-turns on a safe square.
      */
-    fun bumpStays(snapshot: Map<Int, IntArray>): List<Pair<Int, Int>> {
+    fun bumpStays(
+        snapshot: Map<Int, IntArray>,
+        activePlayerId: Int? = null,
+    ): List<Pair<Int, Int>> {
         val expired = mutableListOf<Pair<Int, Int>>()
         for ((pid, pieces) in snapshot) {
             val map = safeStays.getOrPut(pid) { mutableMapOf() }
             for (i in pieces.indices) {
                 val pos = pieces[i]
                 if (pos in safeCells) {
-                    val n = (map[i] ?: 0) + 1
-                    if (n >= 3) { expired += pid to i; map.remove(i) }
-                    else map[i] = n
+                    if (activePlayerId == null || pid == activePlayerId) {
+                        val n = (map[i] ?: 0) + 1
+                        if (n >= 3) {
+                            expired += pid to i
+                            map.remove(i)
+                        } else {
+                            map[i] = n
+                        }
+                    }
                 } else {
                     map.remove(i)
                 }

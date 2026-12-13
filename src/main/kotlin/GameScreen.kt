@@ -16,9 +16,9 @@ fun GameScreen(client: GameClient, s: RemoteState) {
     val snap = s.snapshot ?: return
     val isMyTurn = snap.currentTurn == client.myId && snap.winner == null
 
-    Column(Modifier.fillMaxSize().padding(30.dp)) {
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
         PlayerStrip(snap, client.myId)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -32,7 +32,7 @@ fun GameScreen(client: GameClient, s: RemoteState) {
                 } else {
                     Text(
                         "Rolled: ${snap.currentRoll} — tap a green piece",
-                        fontSize = 24.sp,
+                        fontSize = 22.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color(0xFF2E7D32),
                     )
@@ -55,7 +55,8 @@ fun GameScreen(client: GameClient, s: RemoteState) {
                 onPieceTapped = { pid, idx ->
                     if (pid == client.myId && pid == snap.currentTurn) client.sendMove(idx)
                 },
-                modifier = Modifier.fillMaxSize(),)
+                modifier = Modifier.fillMaxSize(),
+            )
         }
         if (snap.winner != null) {
             Spacer(Modifier.height(12.dp))
@@ -67,13 +68,19 @@ fun GameScreen(client: GameClient, s: RemoteState) {
 
 @Composable
 private fun PlayerStrip(snap: GameSnapshot, myId: Int) {
-    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(24.dp),
+    ) {
         snap.players.forEachIndexed { i, p ->
             val online = p.online
             val isTurn = p.id == snap.currentTurn
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(
+                modifier = Modifier,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 Box(
-                    Modifier.size(if (isTurn) 20.dp else 16.dp).background(
+                    Modifier.size(if (isTurn) 18.dp else 14.dp).background(
                         color = PLAYER_COLORS[i % PLAYER_COLORS.size],
                         shape = androidx.compose.foundation.shape.CircleShape,
                     )
@@ -82,11 +89,13 @@ private fun PlayerStrip(snap: GameSnapshot, myId: Int) {
                     p.name + if (p.id == myId) " (you)" else "",
                     fontSize = 24.sp,
                     fontWeight = if (isTurn) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1,
                 )
                 Text(
                     if (online) "online" else "bot/offline",
                     fontSize = 18.sp,
                     color = if (online) Color(0xFF2E7D32) else Color.Gray,
+                    maxLines = 1,
                 )
             }
         }

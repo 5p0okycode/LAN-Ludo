@@ -18,6 +18,7 @@ object HighLowGame : MiniGame {
     ): Int {
         val base = rng.nextInt(2, 15)               // 2..14
         val next = rng.nextInt(2, 15)
+
         broadcast(buildJsonObject {
             put("type", "minigame"); put("game", id); put("stage", "base")
             put("base", base); put("action", "higherOrLower")
@@ -28,6 +29,7 @@ object HighLowGame : MiniGame {
             return payload["guess"]?.jsonPrimitive?.content
                 ?.takeIf { it in setOf("higher", "lower") }
         }
+
         val (ga, gb) = coroutineScope {
             val a = async { guess(aId) }
             val b = async { guess(bId) }
@@ -44,8 +46,9 @@ object HighLowGame : MiniGame {
         val loser = when {
             ca && !cb -> bId
             !ca && cb -> aId
-            else      -> aId        // tie / both wrong -> attacker loses
+            else      -> -1        // Both correct or both wrong -> Draw
         }
+
         broadcast(buildJsonObject {
             put("type", "minigame"); put("game", id); put("stage", "result")
             put("base", base); put("next", next)

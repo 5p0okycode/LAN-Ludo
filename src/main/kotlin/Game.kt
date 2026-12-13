@@ -7,15 +7,23 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
-import kotlin.random.Random
-
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.random.Random
+import com.openai.client.OpenAIClient
+import com.openai.client.okhttp.OpenAIOkHttpClient
+import com.openai.models.responses.ResponseCreateParams
+import com.openai.models.responses.Response
 
 const val BOARD_SIZE = 52
 const val TURN_TIMEOUT_MS = 60_000L
 
-// Piece positions are 0..BOARD_SIZE-1 on the path, -1 at start.
-// "Home" / final position is BOARD_SIZE - 1 for simplicity here; adjust
+// Piece positions are 0..boardSize-1 on the path, -1 at start.
+// "Home" / final position is boardSize - 1 for simplicity here; adjust
 // if your board uses a separate home column.
 val START_CELLS = setOf(0, 13, 26, 39)
 
@@ -27,6 +35,42 @@ val EFFECT_CELLS: Map<Int, EFFECTS> = mapOf(
     31 to EFFECTS.MULT_TWO,
     44 to EFFECTS.SHIELD,
 )
+
+fun boardSizeForPlayers(playerCount: Int): Int = when {
+    playerCount <= 4 -> 52
+    playerCount <= 6 -> 78
+    playerCount <= 8 -> 104
+    else -> 130
+}
+
+fun PieceCountForPlayers(playerCount: Int): Int = when {
+    playerCount <= 4 -> 4
+    playerCount <= 6 -> 3
+    playerCount <= 8 -> 2
+    else -> 2
+}
+
+fun startCellsFor(boardSize: Int, playerCount: Int): Set<Int> {
+    val n = playerCount.coerceAtLeast(1)
+    return (0 until n).map { (it * boardSize) / n }.toSet()
+}
+
+fun effectCellsForBoard(boardSize: Int, excluded: Set<Int> = emptySet()): Map<Int, EFFECTS> {
+    if (boardSize == BOARD_SIZE && excluded == START_CELLS) return EFFECT_CELLS
+    val effects = EFFECTS.entries
+    val segments = (boardSize / 13).coerceAtLeast(1)
+    val result = linkedMapOf<Int, EFFECTS>()
+    for (seg in 0 until segments) {
+        var idx = seg * 13 + 5
+        while (idx < boardSize - 1 && (idx in excluded || idx in result)) {
+            idx++
+        }
+        if (idx in 0 until boardSize - 1 && idx !in excluded) {
+            result[idx] = effects[seg % effects.size]
+        }
+    }
+    return result
+}
 
 enum class Phase { LOBBY, PLAYING, ENDED }
 
@@ -59,18 +103,24 @@ class Game(private val handicap: HandicapConfig? = null) {
     private var winner: Int? = null
     private var turnStartedAt = 0L
     @Volatile private var currentRoll: Int? = null
+    @Volatile private var inMiniGame = false
 
-
-    // ---- safe squares ----
+    // ---- board & safe squares ----
+    private var boardSize = BOARD_SIZE
+    private var effectCells: Map<Int, EFFECTS> = EFFECT_CELLS
     private lateinit var safe: SafeSquareManager
 
     // ---- comms ----
+    private val hostIp: String by lazy { resolveHostLanIp() }
     private val clients = CopyOnWriteArrayList<ClientHandle>()
     private val incoming = Channel<Pair<Int, JsonObject>>(Channel.UNLIMITED)
-    private val miniGameInputs = Channel<Pair<Int, JsonObject>>(Channel.UNLIMITED)
+    private val miniGameChannels = ConcurrentHashMap<Int, Channel<JsonObject>>()
     private val rng = Random.Default
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val turnMutex = Mutex()
+
+    private fun miniChannel(pid: Int): Channel<JsonObject> =
+        miniGameChannels.computeIfAbsent(pid) { Channel(Channel.UNLIMITED) }
 
     fun setPlayerCount(n: Int) { selectedPlayerCount = n.coerceIn(2, 10) }
     fun setHost(id: Int) { hostId = id }
@@ -112,47 +162,41 @@ class Game(private val handicap: HandicapConfig? = null) {
             while (true) {
                 val line = read.readUTF8Line() ?: break
                 val obj = runCatching { Json.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
-                val type = obj[Msg.TYPE]?.jsonPrimitive?.content ?: continue
+                val type = obj[Msg.TYPE]?.jsonPrimitive?.contentOrNull ?: continue
 
                 if (handle != null) handle.lastSeenMs = System.currentTimeMillis()
 
                 when (type) {
                     "join" -> {
-                        val id = obj["id"]!!.jsonPrimitive.int
+                        val id = obj["id"]?.jsonPrimitive?.intOrNull ?: continue
                         if (handle == null) {
                             handle = ClientHandle(id, write)
                             clients.add(handle)
                         }
                         handle.lastSeenMs = System.currentTimeMillis()
                         incoming.send(id to obj)
-                        if (phase != Phase.LOBBY) {
-                            handle.hasJoinedGame = true
-                            handle.send(Msg.state(snapshot(), turnDeadline()))
-                        }
                     }
-                    "ping" -> handle?.send(Msg.pong()) ?: write.writeStringUtf8(Msg.pong())
+                    "ping" -> runCatching {
+                        handle?.send(Msg.pong()) ?: write.writeStringUtf8(Msg.pong())
+                    }
                     "pong" -> { /* lastSeenMs already bumped above */ }
                     "roll" -> handle?.let { incoming.send(it.playerId to obj) }
                     "move" -> handle?.let { incoming.send(it.playerId to obj) }
-                    "minigame" -> handle?.let { miniGameInputs.send(it.playerId to obj) }
-                    "setPlayerCount" -> {
-                        if (handle?.playerId == hostId && phase == Phase.LOBBY) {
-                            setPlayerCount(obj["count"]!!.jsonPrimitive.int)
-                            broadcastLobby()
-                        }
-                    }
-                    "startGame" -> {
-                        if (handle?.playerId == hostId && phase == Phase.LOBBY) startGame()
-                    }
+                    "minigame" -> handle?.let { miniChannel(it.playerId).send(obj) }
+                    "setPlayerCount" -> handle?.let { incoming.send(it.playerId to obj) }
+                    "startGame" -> handle?.let { incoming.send(it.playerId to obj) }
                 }
             }
+        } catch (_: Throwable) {
+            // Client disconnected or socket errored; handled in finally without cancelling server.
         } finally {
-            handle?.let {
-                clients.remove(it)
-                players.find { p -> p.id == it.playerId }?.online = false
-                if (phase == Phase.LOBBY) broadcastLobby()
-                else broadcastState()
+            handle?.let { h ->
+                clients.remove(h)
+                if (clients.none { it.playerId == h.playerId }) {
+                    incoming.trySend(h.playerId to buildJsonObject { put(Msg.TYPE, "leave") })
+                }
             }
+            runCatching { socket.close() }
         }
     }
 
@@ -161,7 +205,7 @@ class Game(private val handicap: HandicapConfig? = null) {
     // ------------------------------------------------------------------
     private suspend fun broadcastLobby() {
         val lobbyPlayers = players.map { LobbyPlayer(it.id, it.name, it.online) }
-        val msg = Msg.lobbyUpdate(lobbyPlayers, hostId, selectedPlayerCount)
+        val msg = Msg.lobbyUpdate(lobbyPlayers, hostId, selectedPlayerCount, hostIp)
         clients.forEach { runCatching { it.send(msg) } }
     }
 
@@ -169,23 +213,79 @@ class Game(private val handicap: HandicapConfig? = null) {
         if (players.isEmpty()) return
         // Put every participant online BEFORE adding offline bots.
         players.forEach { it.online = true }
+        val botsNeeded = (selectedPlayerCount - players.size).coerceAtLeast(0)
+        val botNames = mutableListOf<String>()
 
+        if (botsNeeded > 0) {
+            val client = OpenAIOkHttpClient.builder()
+                .apiKey("sk-lg-f8b363a8cd07be21ffb7b3e6c4a9ebcb5658b0100037477f08eb03645835c45b")
+                .baseUrl("https://api.llm-gate.space/v1")
+                .build()
+
+            val prompt = "Generate a JSON array containing exactly $botsNeeded unique, fictional player names. " +
+                    "Return only the raw JSON array, with no markdown formatting, no code blocks, and no " +
+                    "introductory text. Format it as strings. Make no mistakes."
+
+            val params = ResponseCreateParams.builder()
+                .model("gpt-6.2-astra")
+                .input(prompt)
+                .build()
+
+            try {
+                val response: Response = client.responses().create(params)
+                response.output().forEach { item ->
+                    item.message().ifPresent { message ->
+                        message.content().forEach { content ->
+                            content.outputText().ifPresent { text ->
+                                // The OpenAI response might still wrap the JSON in markdown despite the prompt.
+                                // We extract the content between the first '[' and last ']'.
+                                val rawText = text.text()
+                                val jsonArrayStr = rawText.substringAfter("[", "").substringBeforeLast("]", "")
+
+                                if (jsonArrayStr.isNotBlank()) {
+                                    // Clean up and split by commas, removing quotes
+                                    botNames.addAll(
+                                        jsonArrayStr.split(",")
+                                            .map { it.trim().removeSurrounding("\"") }
+                                            .filter { it.isNotBlank() }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                println("Error fetching names from OpenAI: ${e.message}")
+            }
+
+        }
+
+        val fallbackNames = listOf("Bot Alpha", "Bot Beta", "Bot Gamma", "Bot Delta", "Bot Epsilon", "Bot Zeta", "Bot Eta", "Bot Theta", "Bot Iota", "Bot Mew")
+        while (botNames.size < botsNeeded) {
+            botNames.add(fallbackNames[botNames.size % fallbackNames.size])
+        }
         if (players.size < selectedPlayerCount) {
-            for (i in 1..selectedPlayerCount-1) {
-                players.add(Player(-100 - i, "Bot $i", 4).apply { online = false })
+            val botsNeeded = selectedPlayerCount - players.size
+            for (i in 0..botsNeeded-1) {
+                players.add(Player(-100 - i, botNames[i], 4).apply { online = false })
             }
         } else {
             if (players.size !in 2..10) return
             if (players.size > selectedPlayerCount) {
-                players.subList(selectedPlayerCount, players.size).clear()
+                val toRemove = players.drop(selectedPlayerCount)
+                players.removeAll(toRemove)
             }
         }
 
+        boardSize = boardSizeForPlayers(players.size)
+        val startCells = startCellsFor(boardSize, players.size)
+        effectCells = effectCellsForBoard(boardSize, excluded = startCells)
+
         safe = SafeSquareManager(
-            boardSize = BOARD_SIZE,
+            boardSize = boardSize,
             count = players.size,
             rng = rng,
-            excluded = START_CELLS,
+            excluded = startCells,
         )
         safe.initialise()
 
@@ -204,20 +304,76 @@ class Game(private val handicap: HandicapConfig? = null) {
     // ------------------------------------------------------------------
     private suspend fun dispatcher() {
         for ((pid, obj) in incoming) {
-            when (obj[Msg.TYPE]?.jsonPrimitive?.content) {
+            when (obj[Msg.TYPE]?.jsonPrimitive?.contentOrNull) {
                 "join" -> {
-                    val name = obj["name"]!!.jsonPrimitive.content
-                    if (hostId == -1) hostId = pid
-                    if (players.none { it.id == pid }) {
-                        players.add(Player(pid, name, 4))
+                    val name = obj["name"]?.jsonPrimitive?.contentOrNull?.ifBlank { "Player" } ?: "Player"
+                    if (phase == Phase.LOBBY) {
+                        if (hostId == -1) hostId = pid
+                        val existing = players.firstOrNull { it.id == pid }
+                        if (existing == null) {
+                            players.add(Player(pid, name, 4))
+                        } else {
+                            existing.online = true
+                        }
+                        broadcastLobby()
+                    } else {
+                        val existing = players.firstOrNull { it.id == pid }
+                        if (existing != null) {
+                            existing.online = true
+                            broadcastSystem("${existing.name} reconnected.")
+                            broadcastState()
+                        } else {
+                            clients.firstOrNull { it.playerId == pid }
+                                ?.let { runCatching { it.send(Msg.error("Game already in progress.")) } }
+                        }
                     }
-                    if (phase == Phase.LOBBY) broadcastLobby()
+                }
+                "leave" -> {
+                    if (clients.none { it.playerId == pid }) {
+                        if (phase == Phase.LOBBY) {
+                            players.removeIf { it.id == pid }
+                            if (hostId == pid) hostId = players.firstOrNull()?.id ?: -1
+                            broadcastLobby()
+                        } else if (phase == Phase.PLAYING) {
+                            val p = players.firstOrNull { it.id == pid }
+                            if (p != null && p.online) {
+                                p.online = false
+                                broadcastSystem("${p.name} disconnected.")
+                                broadcastState()
+                                if (p.id == currentTurn && !inMiniGame) {
+                                    scope.launch { autoPlayFor(p) }
+                                }
+                            }
+                        }
+                    }
+                }
+                "setPlayerCount" -> {
+                    if (pid == hostId && phase == Phase.LOBBY) {
+                        obj["count"]?.jsonPrimitive?.intOrNull?.let { count ->
+                            setPlayerCount(count)
+                            broadcastLobby()
+                        }
+                    }
+                }
+                "startGame" -> {
+                    if (pid == hostId && phase == Phase.LOBBY) {
+                        turnMutex.withLock {
+                            if (phase == Phase.LOBBY) {
+                                try {
+                                    startGame()
+                                } catch (e: Throwable) {
+                                    println("startGame FAILED: ${e.message}")
+                                    e.printStackTrace()
+                                }
+                            }
+                        }
+                    }
                 }
                 "roll" -> if (phase == Phase.PLAYING) {
                     scope.launch { handleRoll(pid) }
                 }
                 "move" -> if (phase == Phase.PLAYING) {
-                    val pieceIndex = obj["pieceIndex"]!!.jsonPrimitive.int
+                    val pieceIndex = obj["pieceIndex"]?.jsonPrimitive?.intOrNull ?: continue
                     scope.launch { handleMove(pid, pieceIndex) }
                 }
             }
@@ -234,10 +390,12 @@ class Game(private val handicap: HandicapConfig? = null) {
             val now = System.currentTimeMillis()
             val cur = players.firstOrNull { it.id == currentTurn } ?: continue
 
-            if (cur.online && now - turnStartedAt > TURN_TIMEOUT_MS) {
+            if (!inMiniGame && cur.online && now - turnStartedAt > TURN_TIMEOUT_MS) {
                 cur.online = false
                 broadcastSystem("${cur.name} timed out — marked offline.")
                 broadcastState()
+                autoPlayFor(cur)
+            } else if (!inMiniGame && !cur.online && !turnMutex.isLocked && now - turnStartedAt > 2_000L) {
                 autoPlayFor(cur)
             }
 
@@ -247,7 +405,12 @@ class Game(private val handicap: HandicapConfig? = null) {
                         if (p.online) {
                             p.online = false
                             broadcastSystem("${p.name} disconnected.")
-                            if (phase == Phase.PLAYING) broadcastState()
+                            if (phase == Phase.PLAYING) {
+                                broadcastState()
+                                if (p.id == currentTurn && !inMiniGame) {
+                                    scope.launch { autoPlayFor(p) }
+                                }
+                            }
                         }
                     }
                 }
@@ -273,16 +436,20 @@ class Game(private val handicap: HandicapConfig? = null) {
             broadcastSystem("${p.name} rolled $roll and moved piece ${pieceIndex + 1}.")
 
             val dest = p.pieces[pieceIndex]
-            if (dest in 0 until BOARD_SIZE - 1 && dest !in safe.safeCells) {
+            if (dest in 0 until boardSize - 1 && dest !in safe.safeCells) {
                 findCollision(dest, exclude = p.id)?.let { (otherId, otherPieceIdx) ->
                     val other = players.first { it.id == otherId }
                     val loser = resolveMiniGame(p.id, otherId)
+                    if (loser==-1) {
+                        p.pieces[pieceIndex]= (p.pieces[pieceIndex]-1).coerceAtLeast(-1)
+                        broadcastSystem("Draw")
+                    }
                     if (loser == otherId) other.pieces[otherPieceIdx] = -1
                     else p.pieces[pieceIndex] = -1
                     broadcastSystem("${players.first { it.id == loser }.name} lost the mini-game.")
                 }
             }
-            if (dest in EFFECT_CELLS) handleEffect(p, dest)
+            if (dest in effectCells) handleEffect(p, dest)
         } else {
             broadcastSystem("${p.name} rolled $roll (no legal moves).")
         }
@@ -330,7 +497,7 @@ class Game(private val handicap: HandicapConfig? = null) {
 
         val dest = p.pieces[pieceIndex]
 
-        if (dest in 0 until BOARD_SIZE - 1 && dest !in safe.safeCells) {
+        if (dest in 0 until boardSize - 1 && dest !in safe.safeCells) {
             findCollision(dest, exclude = pid)?.let { (otherId, otherPieceIdx) ->
                 val other = players.first { it.id == otherId }
                 val loser = resolveMiniGame(pid, otherId)
@@ -340,7 +507,7 @@ class Game(private val handicap: HandicapConfig? = null) {
             }
         }
 
-        if (dest in EFFECT_CELLS) handleEffect(p, dest)
+        if (dest in effectCells) handleEffect(p, dest)
 
         tickEffects(p)
         currentRoll = null
@@ -349,7 +516,7 @@ class Game(private val handicap: HandicapConfig? = null) {
     }
 
     private suspend fun handleEffect(p: Player, cell: Int) {
-        val effect = EFFECT_CELLS[cell] ?: return
+        val effect = effectCells[cell] ?: return
         p.effects.add(effect to 2)
         broadcastSystem("${p.name} landed on the ${effect.label} square!")
     }
@@ -412,21 +579,34 @@ class Game(private val handicap: HandicapConfig? = null) {
         if (!a.online && !b.online) return aId
 
 
+        drainMiniChannel(aId)
+        drainMiniChannel(bId)
         val game = MiniGames.pick(rng)
         broadcastSystem("Mini-game: ${a.name} vs ${b.name} — ${game.displayName}")
 
-        return game.play(
-            aId, bId, a.name, b.name,
-            out = { pid, payload -> sendTo(pid, payload) },
-            broadcast = { payload -> sendToBoth(aId, bId, payload) },
-            input = { pid, timeoutMs -> awaitPlayerInput(pid, timeoutMs) },
-            rng = rng,
-        )
+        inMiniGame = true
+        return try {
+            game.play(
+                aId, bId, a.name, b.name,
+                out = { pid, payload -> sendTo(pid, payload) },
+                broadcast = { payload -> sendToBoth(aId, bId, payload) },
+                input = { pid, timeoutMs -> awaitPlayerInput(pid, timeoutMs) },
+                rng = rng,
+            )
+        } finally {
+            inMiniGame = false
+            turnStartedAt = System.currentTimeMillis()
+        }
+    }
+
+    private fun drainMiniChannel(pid: Int) {
+        val ch = miniChannel(pid)
+        while (ch.tryReceive().isSuccess) { /* discard stale inputs */ }
     }
 
     private suspend fun sendTo(pid: Int, payload: JsonObject) {
         clients.firstOrNull { it.playerId == pid }
-            ?.send(payload.toString() + "\n")
+            ?.let { runCatching { it.send(payload.toString() + "\n") } }
     }
 
     private suspend fun sendToBoth(aId: Int, bId: Int, payload: JsonObject) {
@@ -435,25 +615,14 @@ class Game(private val handicap: HandicapConfig? = null) {
     }
 
     /**
-     * Pull the next mini-game input from `pid` off `miniGameInputs` within
-     * `timeoutMs`. Inputs from other players are buffered into `deferred`
-     * and re-sent back onto the channel after this call returns so the
-     * other player's `awaitPlayerInput` sees them.
+     * Pull the next mini-game input from `pid`'s dedicated channel within
+     * `timeoutMs`. Dedicated per-player channels avoid cross-player blocking
+     * when simultaneous mini-games await both players concurrently.
      */
     private suspend fun awaitPlayerInput(pid: Int, timeoutMs: Long): JsonElement? {
-        val deferred = mutableListOf<Pair<Int, JsonObject>>()
-        try {
-            return withTimeoutOrNull(timeoutMs) {
-                while (true) {
-                    val (id, obj) = miniGameInputs.receive()
-                    if (id == pid) return@withTimeoutOrNull obj["payload"] ?: JsonNull
-                    deferred += id to obj
-                }
-                @Suppress("UNREACHABLE_CODE")
-                null
-            }
-        } finally {
-            deferred.forEach { miniGameInputs.send(it) }
+        val ch = miniChannel(pid)
+        return withTimeoutOrNull(timeoutMs) {
+            ch.receive()["payload"] ?: JsonNull
         }
     }
 
@@ -463,7 +632,7 @@ class Game(private val handicap: HandicapConfig? = null) {
     private fun isLegalMove(p: Player, idx: Int, roll: Int): Boolean {
         if (idx !in p.pieces.indices) return false
         val pos = p.pieces[idx]
-        return if (pos == -1) roll == 6 else pos + roll <= BOARD_SIZE - 1
+        return if (pos == -1) roll == 6 else pos + roll <= boardSize - 1
     }
 
     private fun applyMove(p: Player, idx: Int, roll: Int) {
@@ -486,7 +655,7 @@ class Game(private val handicap: HandicapConfig? = null) {
     }
 
     private suspend fun advanceTurn() {
-        val finished = players.firstOrNull { p -> p.pieces.all { it == BOARD_SIZE - 1 } }
+        val finished = players.firstOrNull { p -> p.pieces.all { it == boardSize - 1 } }
         if (finished != null) {
             winner = finished.id
             phase = Phase.ENDED
@@ -496,13 +665,17 @@ class Game(private val handicap: HandicapConfig? = null) {
         if (players.none { it.online }) { phase = Phase.ENDED; return }
         val i = players.indexOfFirst { it.id == currentTurn }
 
-        val snapshotNow = players.associate { it.id to it.pieces }
-        if(currentTurn==players[0].id) safe.rotate(snapshotNow)
-        val expired = safe.bumpStays(snapshotNow)
+        val expired = safe.bumpStays(
+            players.associate { it.id to it.pieces },
+            activePlayerId = currentTurn,
+        )
         for ((pid, idx) in expired) {
             val p = players.first { it.id == pid }
             p.pieces[idx] = -1
             broadcastSystem("${p.name}'s piece timed out on a safe square.")
+        }
+        if (currentTurn == players[0].id) {
+            safe.rotate(players.associate { it.id to it.pieces })
         }
 
         val next = players[(i + 1).mod(players.size)]
@@ -521,7 +694,7 @@ class Game(private val handicap: HandicapConfig? = null) {
         if (phase == Phase.PLAYING) turnStartedAt + TURN_TIMEOUT_MS else null
 
     private fun snapshot(): GameSnapshot {
-        val finished = players.filter { p -> p.pieces.all { it == BOARD_SIZE - 1 } }
+        val finished = players.filter { p -> p.pieces.all { it == boardSize - 1 } }
         if (finished.isNotEmpty() && winner == null) {
             winner = finished.first().id
             phase = Phase.ENDED
@@ -537,8 +710,8 @@ class Game(private val handicap: HandicapConfig? = null) {
                 p.id to p.pieces.indices.map { safe.staysFor(p.id, it) }
             },
             currentRoll = currentRoll,
-            boardSize = BOARD_SIZE,
-            effectCells = EFFECT_CELLS
+            boardSize = boardSize,
+            effectCells = effectCells
         )
     }
 
@@ -551,4 +724,39 @@ class Game(private val handicap: HandicapConfig? = null) {
         val msg = Msg.system(text)
         clients.forEach { runCatching { it.send(msg) } }
     }
+}
+
+fun resolveHostLanIp(): String {
+    val routed = runCatching {
+        DatagramSocket().use { sock ->
+            sock.connect(InetAddress.getByName("8.8.8.8"), 10002)
+            sock.localAddress
+        }
+    }.getOrNull()
+    if (routed is Inet4Address && !routed.isLoopbackAddress && !routed.isLinkLocalAddress) {
+        return routed.hostAddress
+    }
+
+    val candidates = runCatching {
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
+            .flatMap { iface -> iface.inetAddresses.toList().map { iface to it } }
+            .filter { (_, addr) ->
+                addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress
+            }
+    }.getOrDefault(emptyList())
+
+    val preferred = candidates.firstOrNull { (iface, addr) ->
+        val name = iface.name.lowercase()
+        addr.isSiteLocalAddress &&
+            !name.startsWith("docker") &&
+            !name.startsWith("br-") &&
+            !name.startsWith("veth") &&
+            !name.startsWith("virbr")
+    } ?: candidates.firstOrNull { (_, addr) -> addr.isSiteLocalAddress }
+        ?: candidates.firstOrNull()
+
+    return preferred?.second?.hostAddress
+        ?: runCatching { InetAddress.getLocalHost().hostAddress }.getOrNull()
+        ?: "127.0.0.1"
 }

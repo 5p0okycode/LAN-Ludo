@@ -12,6 +12,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
+import androidx.compose.ui.window.rememberWindowState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -23,7 +24,11 @@ fun main() = application {
     var connected by remember { mutableStateOf(false) }
     var connectError by remember { mutableStateOf<String?>(null) }
 
-    Window(onCloseRequest = ::exitApplication, title = "Ludo LAN") {
+    Window(
+        onCloseRequest = ::exitApplication,
+        title = "Ludo LAN",
+        state = rememberWindowState(width = 1000.dp, height = 900.dp),
+    ) {
         val scope = rememberCoroutineScope()
         val s by client.state
 

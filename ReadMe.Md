@@ -20,7 +20,7 @@ Spielbrett:
         (- 4 "Start"-Felder (4 Spieler je 1))
 
 - 5-10 Spieler 
-    - 110 Felder 
+    - 160 Felder 
         - 60 gemeinsame Lauffelder
         - 20 "Safe"-Felder (10 Spieler je 2)
         - 20 "Haus"-Felder (10 Spieler je 2)

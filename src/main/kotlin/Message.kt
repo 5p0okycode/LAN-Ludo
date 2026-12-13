@@ -70,11 +70,17 @@ object Msg {
 
     // ---------- Server -> Client ----------
 
-    fun lobbyUpdate(players: List<LobbyPlayer>, hostId: Int, maxPlayers: Int): String =
+    fun lobbyUpdate(
+        players: List<LobbyPlayer>,
+        hostId: Int,
+        maxPlayers: Int,
+        hostIp: String = "",
+    ): String =
         buildJsonObject {
             put(TYPE, "lobby")
             put("hostId", hostId)
             put("maxPlayers", maxPlayers)
+            put("hostIp", hostIp)
             put("players", JsonArray(players.map { it.toJson() }))
         }.toLine()
 
@@ -91,6 +97,12 @@ object Msg {
         put("safeStays", buildJsonObject {
             snap.safeStays.forEach { (pid, counts) ->
                 put(pid.toString(), JsonArray(counts.map { JsonPrimitive(it) }))
+            }
+        })
+        put("boardSize", snap.boardSize)
+        put("effectCells", buildJsonObject {
+            snap.effectCells.forEach { (cell, effect) ->
+                put(cell.toString(), effect.name)
             }
         })
     }.toLine()

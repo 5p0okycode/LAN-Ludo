@@ -1,5 +1,7 @@
 package `Mini-Games`
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.*
 import kotlin.random.Random
 
@@ -7,7 +9,7 @@ object BlackjackGame : MiniGame {
     override val id = "blackjack"
     override val displayName = "Blackjack"
 
-    private fun draw(rng: Random): Int = rng.nextInt(2, 12)  // 2..11, A=11 but no soft aces to keep it simple
+    private fun draw(rng: Random): Int = rng.nextInt(2, 12)
     private fun score(cards: List<Int>): Int = cards.sum()
 
     override suspend fun play(
@@ -17,13 +19,7 @@ object BlackjackGame : MiniGame {
         input: suspend (Int, Long) -> JsonElement?,
         rng: Random,
     ): Int {
-        val dealer = 17 + rng.nextInt(0, 4)
-        broadcast(buildJsonObject {
-            put("type", "minigame")
-            put("game", id)
-            put("stage", "dealer")
-            put("dealer", dealer)
-        })
+        broadcast(buildJsonObject { put("type", "minigame"); put("game", id) })
 
         suspend fun playHand(pid: Int, name: String): Int {
             val hand = mutableListOf(draw(rng))
@@ -31,7 +27,6 @@ object BlackjackGame : MiniGame {
                 out(pid, buildJsonObject {
                     put("type", "minigame"); put("game", id)
                     put("stage", "hand"); put("hand", JsonArray(hand.map { JsonPrimitive(it) }))
-                    put("dealer", dealer)
                     put("action", "hitOrStand")
                 })
                 val choice = (input(pid, 20_000) as? JsonObject)
@@ -45,25 +40,26 @@ object BlackjackGame : MiniGame {
             out(pid, buildJsonObject {
                 put("type", "minigame"); put("game", id)
                 put("stage", "final"); put("finalScore", s)
-                put("dealer", dealer)
             })
             return s
         }
 
-        val sa = playHand(aId, aName)
-        val sb = playHand(bId, bName)
+        // Play hands concurrently so they don't wait for each other
+        val (sa, sb) = coroutineScope {
+            val ha = async { playHand(aId, aName) }
+            val hb = async { playHand(bId, bName) }
+            ha.await() to hb.await()
+        }
 
-        fun verdict(s: Int): Int = when {
-            s > 21 -> -1           // bust
-            s > dealer -> s        // beat dealer
-            else -> 0              // lose to dealer
-        }
-        val va = verdict(sa); val vb = verdict(sb)
         val loser = when {
-            va == vb -> aId          // tie: attacker (a) loses
-            va < vb -> aId
-            else -> bId
+            sa > 21 && sb > 21 -> -1 // Double bust -> Draw
+            sa > 21 -> aId           // A busts -> A loses
+            sb > 21 -> bId           // B busts -> B loses
+            sa > sb -> bId           // A higher -> B loses
+            sb > sa -> aId           // B higher -> A loses
+            else -> -1               // Tie -> Draw
         }
+
         broadcast(buildJsonObject {
             put("type", "minigame"); put("game", id); put("stage", "result")
             put("scores", buildJsonObject { put(aId.toString(), sa); put(bId.toString(), sb) })

@@ -28,21 +28,26 @@ object Duel : MiniGame {
         })
 
         val windowMs = 3_000L
-        val firstTap = coroutineScope {
+        val slowerTap = coroutineScope {
             val a = async { tapTime(aId, input, windowMs) }
             val b = async { tapTime(bId, input, windowMs) }
             val ta = a.await(); val tb = b.await()
+
             when {
-                ta == null && tb == null -> null
-                ta == null -> bId
-                tb == null -> aId
-                ta <= tb -> aId
-                else -> bId
+                ta == null && tb == null -> -1 // Both timeout -> Draw
+                ta == null -> aId
+                tb == null -> bId
+                ta == tb -> -1                 // Exact same ms -> Draw
+                ta < tb -> bId                 // A was faster -> B loses
+                else -> aId                    // B was faster -> A loses
             }
         }
+
         // False start: anyone who tapped before "go" lost; treat as their loss.
+        // (Currently returns null, but here is where you'd hook it in)
         val early = falseStarts(aId, bId)
-        val loser = early ?: firstTap ?: aId
+        val loser = early ?: slowerTap
+
         broadcast(buildJsonObject {
             put("type", "minigame"); put("game", id); put("stage", "result")
             put("loser", loser)
@@ -60,7 +65,5 @@ object Duel : MiniGame {
         return System.currentTimeMillis()
     }
 
-    // A simpler version of the false-start rule: any tap *before* "go"
-    // is discarded by the server (the `input` channel is only opened at "go").
     private fun falseStarts(aId: Int, bId: Int): Int? = null
 }

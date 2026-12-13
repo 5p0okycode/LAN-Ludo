@@ -33,13 +33,14 @@ object RockPaperScissorsGame : MiniGame {
         }
 
         val loser = when {
-            pa == null && pb == null -> aId
+            pa == null && pb == null -> -1 // Both timeout -> Draw
             pa == null -> aId
             pb == null -> bId
-            pa == pb -> aId                       // tie -> attacker loses
-            beats[pa] == pb -> bId
-            else -> aId
+            pa == pb -> -1                 // Exact tie -> Draw
+            beats[pa] == pb -> bId         // A beats B -> B loses
+            else -> aId                    // B beats A -> A loses
         }
+
         broadcast(buildJsonObject {
             put("type", "minigame"); put("game", id); put("stage", "result")
             put("a", pa ?: "timeout"); put("b", pb ?: "timeout"); put("loser", loser)

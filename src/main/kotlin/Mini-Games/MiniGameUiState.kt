@@ -28,9 +28,9 @@ sealed class MiniGameUiState {
     ) : MiniGameUiState()
 
     // ---- Reaction ----
-    data object ReactionWait : MiniGameUiState()
-    data class ReactionGo(val goAtMs: Long) : MiniGameUiState()
-    data class ReactionResult(val loser: Int) : MiniGameUiState()
+    data object DuelWait : MiniGameUiState()
+    data class DuelGo(val goAtMs: Long) : MiniGameUiState()
+    data class DuelResult(val loser: Int) : MiniGameUiState()
 
     // ---- Shared ----
     data class Finished(val loser: Int) : MiniGameUiState()
@@ -76,10 +76,10 @@ class MiniGameController(private val client: GameClient) {
                 )
                 else -> state
             }
-            "reaction", "Duel" -> when (stage) {
-                "wait" -> MiniGameUiState.ReactionWait
-                "go" -> MiniGameUiState.ReactionGo(System.currentTimeMillis())
-                "result" -> MiniGameUiState.ReactionResult(obj.int("loser"))
+            "Duel" -> when (stage) {
+                "wait" -> MiniGameUiState.DuelWait
+                "go" -> MiniGameUiState.DuelGo(System.currentTimeMillis())
+                "result" -> MiniGameUiState.DuelResult(obj.int("loser"))
                 else -> state
             }
             else -> state

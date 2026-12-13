@@ -54,7 +54,7 @@ fun LudoBoardRouter(
     onPieceTapped: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (snapshot.boardSize == 52) {
+    if (snapshot.players.size <= 4 && snapshot.boardSize == 52) {
         LudoBoard(snapshot, myId, piecePainter, onPieceTapped, modifier)
     } else {
         RingLudoBoard(snapshot, myId, piecePainter, onPieceTapped, modifier)
@@ -356,7 +356,7 @@ private fun DrawScope.drawPiece(
     rotate(degrees = tiltDeg, pivot = center) {
         translate(left = center.x - radius, top = center.y - radius) {
             with(painter) { draw(size = Size(radius * 2f, radius * 2f), colorFilter = BlendModeColorFilter(
-                PLAYER_COLORS[PlayerNum],
+                PLAYER_COLORS[PlayerNum % PLAYER_COLORS.size],
                 BlendMode.Overlay
             )) }
         }
@@ -392,11 +392,10 @@ private fun hitTestPiece(
 }
 
 /**
- * Ring-shaped Ludo board made of square cells.
+ * Ring-shaped Ludo board made of cells arranged around a circle.
  *
- * Each path cell is a square, but cells are laid out around a circle
- * instead of in a cross. Requires `snapshot.boardSize > 0` and
- * `snapshot.effectCells` to be populated by the server.
+ * Designed for 5–10 player boards (and any non-52 boardSize). Requires
+ * `snapshot.boardSize > 0` and `snapshot.effectCells` to be populated.
  *
  * @param innerRadius fraction of `side/2` for the inner edge of the ring (0..1).
  * @param outerRadius fraction of `side/2` for the outer edge of the ring (0..1).
@@ -408,13 +407,14 @@ fun RingLudoBoard(
     piecePainter: Painter,
     onPieceTapped: (playerId: Int, pieceIndex: Int) -> Unit,
     modifier: Modifier = Modifier,
-    innerRadius: Float = 0.55f,
-    outerRadius: Float = 0.95f,
+    innerRadius: Float = 0.80f,
+    outerRadius: Float = 0.96f,
 ) {
     require(snapshot.boardSize > 0) { "boardSize must be set on GameSnapshot" }
 
     val n = snapshot.boardSize
-    val piecesPerPlayer = snapshot.pieces.size / snapshot.players.size.coerceAtLeast(1)
+    val playerCount = snapshot.players.size.coerceAtLeast(1)
+    val piecesPerPlayer = snapshot.pieces.size / playerCount
 
     val effectPainters = mapOf(
         EFFECTS.PLUS_ONE to painterResource("effect Squares/Plus1.png"),
@@ -428,91 +428,151 @@ fun RingLudoBoard(
         val sideDp = minOf(maxWidth, maxHeight)
         val side = with(LocalDensity.current) { sideDp.toPx() }
 
-        // Cell size derived from ring geometry: the ring band width
-        // is (outer - inner) * side/2. Each cell is a square inset slightly.
-        val bandWidth = (outerRadius - innerRadius) * side / 2f
-        val cell = bandWidth * 0.92f
+        val half = side / 2f
+        val midRadiusPx = ((innerRadius + outerRadius) / 2f) * half
+        val chord = (2.0 * midRadiusPx * sin(PI / n)).toFloat()
+        val bandWidth = (outerRadius - innerRadius) * half
+        val cellWidth = chord * 0.94f
+        val cellHeight = maxOf(cellWidth, bandWidth * 0.92f)
+        val pieceRadius = maxOf(cellWidth * 0.42f, side * 0.014f).coerceAtMost(cellHeight * 0.45f)
 
-        val geometry = remember(n, side, innerRadius, outerRadius, cell) {
-            RingGeometry(n, side, innerRadius, outerRadius, cell)
+        val geometry = remember(n, side, innerRadius, outerRadius, cellWidth, cellHeight, pieceRadius) {
+            RingGeometry(n, side, innerRadius, outerRadius, cellWidth, cellHeight, pieceRadius)
         }
 
         val piecePositions = remember(snapshot, piecesPerPlayer, geometry) {
             computeRingPieceCenters(snapshot, piecesPerPlayer, geometry)
         }
 
+        val startCellOwners = remember(n, playerCount) {
+            (0 until playerCount).associateBy { (it * n) / playerCount }
+        }
+
         Canvas(
             modifier = Modifier.size(sideDp).pointerInput(snapshot, myId, geometry) {
                 detectTapGestures { tap ->
                     val hit = hitTestRingPiece(
-                        tap, snapshot, piecesPerPlayer, piecePositions, myId, geometry.cell
+                        tap, snapshot, piecesPerPlayer, piecePositions, myId, geometry
                     )
                     if (hit != null) onPieceTapped(hit.first, hit.second)
                 }
             }
         ) {
-            // 1. Draw every path cell as a square, rotated to face outward.
+            // 0. Ring track backdrop and interior home bases so the board stands out.
+            drawCircle(
+                color = Color(0xFFE0E5EA),
+                radius = midRadiusPx,
+                center = Offset(half, half),
+                style = Stroke(width = bandWidth * 1.12f),
+            )
+            drawCircle(
+                color = Color(0xFF90A4AE),
+                radius = outerRadius * half + bandWidth * 0.06f,
+                center = Offset(half, half),
+                style = Stroke(width = 2f),
+            )
+            drawCircle(
+                color = Color(0xFF90A4AE),
+                radius = innerRadius * half - bandWidth * 0.06f,
+                center = Offset(half, half),
+                style = Stroke(width = 2f),
+            )
+
+            snapshot.players.forEachIndexed { pIdx, _ ->
+                val pColor = PLAYER_COLORS[pIdx % PLAYER_COLORS.size]
+                val anchor = geometry.benchAnchor(pIdx, playerCount)
+                val startCenter = geometry.cellCenter((pIdx * n) / playerCount)
+                drawLine(
+                    color = pColor.copy(alpha = 0.45f),
+                    start = anchor,
+                    end = startCenter,
+                    strokeWidth = 3f,
+                )
+                val padRadius = pieceRadius * 2.55f
+                drawCircle(
+                    color = pColor.copy(alpha = 0.16f),
+                    radius = padRadius,
+                    center = anchor,
+                )
+                drawCircle(
+                    color = pColor.copy(alpha = 0.65f),
+                    radius = padRadius,
+                    center = anchor,
+                    style = Stroke(width = 2f),
+                )
+            }
+
+            // 1. Draw every path cell around the ring.
             for (i in 0 until n) {
                 val center = geometry.cellCenter(i)
                 val angleDeg = geometry.cellRotationDeg(i)
                 val isSafe   = i in snapshot.safeCells
                 val isEffect = i in snapshot.effectCells
                 val isFinish = i == n - 1
-                val isStart  = i in geometry.startCells(snapshot.players.size)
+                val startOwner = startCellOwners[i]
 
                 val color = when {
-                    isFinish   -> Color(0xFFA5D6A7)
-                    isStart    -> Color(0xFFC8E6C9)
-                    isSafe     -> Color(0xFF90CAF9)
-                    isEffect   -> Color(0xFFFFE082)
-                    i % 2 == 0 -> Color(0xFFF5F5F5)
-                    else       -> Color(0xFFFFFFFF)
+                    isFinish           -> Color(0xFF81C784)
+                    startOwner != null -> PLAYER_COLORS[startOwner % PLAYER_COLORS.size].copy(alpha = 0.35f)
+                    isSafe             -> Color(0xFF90CAF9)
+                    isEffect           -> Color(0xFFFFE082)
+                    i % 2 == 0         -> Color(0xFFF3F4F6)
+                    else               -> Color(0xFFFFFFFF)
                 }
 
+                val borderColor = when {
+                    isFinish           -> Color(0xFF2E7D32)
+                    startOwner != null -> PLAYER_COLORS[startOwner % PLAYER_COLORS.size]
+                    else               -> Color(0xFF616161)
+                }
+                val borderStroke = if (isFinish || startOwner != null) 2.5f else 1.4f
+
                 rotate(degrees = angleDeg, pivot = center) {
-                    val topLeft = Offset(center.x - cell / 2f, center.y - cell / 2f)
-                    drawRect(color, topLeft = topLeft, size = Size(cell, cell))
+                    val topLeft = Offset(center.x - cellWidth / 2f, center.y - cellHeight / 2f)
+                    drawRect(color, topLeft = topLeft, size = Size(cellWidth, cellHeight))
                     drawRect(
-                        Color(0xFFBDBDBD),
+                        borderColor,
                         topLeft = topLeft,
-                        size = Size(cell, cell),
-                        style = Stroke(1f),
+                        size = Size(cellWidth, cellHeight),
+                        style = Stroke(borderStroke),
                     )
                 }
             }
 
-            // 2. Safe-square overlays.
+            val iconSide = minOf(cellWidth, cellHeight) * 0.92f
+            val iconSize = Size(iconSide, iconSide)
+
+            // 2. Safe-square overlays, oriented right-side up.
             snapshot.safeCells.forEach { index ->
                 if (index !in 0 until n) return@forEach
                 val center = geometry.cellCenter(index)
-                val angleDeg = geometry.cellRotationDeg(index)
-                val s = Size(cell * 0.9f, cell * 0.9f)
+                val angleDeg = geometry.iconRotationDeg(index)
                 rotate(degrees = angleDeg, pivot = center) {
-                    translate(left = center.x - s.width / 2f, top = center.y - s.height / 2f) {
-                        with(safePainter) { draw(size = s) }
+                    translate(left = center.x - iconSize.width / 2f, top = center.y - iconSize.height / 2f) {
+                        with(safePainter) { draw(size = iconSize) }
                     }
                 }
             }
 
-            // 3. Effect overlays.
+            // 3. Effect overlays, oriented right-side up.
             snapshot.effectCells.forEach { (index, effect) ->
                 if (index !in 0 until n) return@forEach
                 val center = geometry.cellCenter(index)
-                val angleDeg = geometry.cellRotationDeg(index)
-                val s = Size(cell * 0.9f, cell * 0.9f)
+                val iconAngle = geometry.iconRotationDeg(index)
+                val cellAngle = geometry.cellRotationDeg(index)
                 val painter = effectPainters.getValue(effect)
-                rotate(degrees = angleDeg, pivot = center) {
-                    translate(left = center.x - s.width / 2f, top = center.y - s.height / 2f) {
-                        with(painter) { draw(size = s) }
+                rotate(degrees = iconAngle, pivot = center) {
+                    translate(left = center.x - iconSize.width / 2f, top = center.y - iconSize.height / 2f) {
+                        with(painter) { draw(size = iconSize) }
                     }
                 }
                 if (index in snapshot.safeCells) {
-                    rotate(degrees = angleDeg, pivot = center) {
+                    rotate(degrees = cellAngle, pivot = center) {
                         drawRect(
                             Color(0xFF1565C0),
-                            topLeft = Offset(center.x - cell / 2f, center.y - cell / 2f),
-                            size = Size(cell, cell),
-                            style = Stroke(cell * 0.1f),
+                            topLeft = Offset(center.x - cellWidth / 2f, center.y - cellHeight / 2f),
+                            size = Size(cellWidth, cellHeight),
+                            style = Stroke(maxOf(cellWidth * 0.12f, 2f)),
                         )
                     }
                 }
@@ -533,7 +593,7 @@ fun RingLudoBoard(
 
                     drawPiece(
                         center = center,
-                        radius = cell * 0.38f,
+                        radius = pieceRadius,
                         tiltDeg = 15f,
                         tint = baseColor,
                         painter = piecePainter,
@@ -551,18 +611,21 @@ fun RingLudoBoard(
 // ============================================================
 
 /**
- * Encapsulates the math for placing `n` square cells around a ring.
+ * Encapsulates the math for placing `n` cells around a ring.
  *
  * - All cells live on a circle of radius `midRadius = (inner+outer)/2 * side/2`.
  * - Cell `i` is at angle `-PI/2 + 2*PI*i/n` (so index 0 is at 12 o'clock).
- * - Each cell is rotated so its "top" faces away from the centre.
+ * - Each cell is rotated so its "top" faces away from the centre, while
+ *   special-space icons flip 180° on the bottom half so they stay right-side up.
  */
 private class RingGeometry(
     val n: Int,
     val side: Float,
     val innerRadius: Float,
     val outerRadius: Float,
-    val cell: Float,
+    val cellWidth: Float,
+    val cellHeight: Float,
+    val pieceRadius: Float,
 ) {
     private val half = side / 2f
     private val midRadius = ((innerRadius + outerRadius) / 2f) * half
@@ -575,28 +638,42 @@ private class RingGeometry(
         )
     }
 
-    /** Rotation so the square's top edge faces outward. */
+    /** Rotation so the cell's top edge faces outward. */
     fun cellRotationDeg(i: Int): Float {
-        // Index 0 is at top (-90°). A square at angle θ (in radians, from
-        // screen coords) should be rotated θ + 90° so its "up" points
-        // away from the centre.
         val angleDeg = (-90.0 + 360.0 * i / n)
         return (angleDeg + 90.0).toFloat()
     }
 
-    fun startCells(playerCount: Int): Set<Int> =
-        (0 until playerCount).map { (it * n) / playerCount }.toSet()
+    /**
+     * Rotation for special-space icons so they stay aligned with the cell
+     * edges while never rendering upside-down on the bottom half of the ring.
+     */
+    fun iconRotationDeg(i: Int): Float {
+        val deg = ((cellRotationDeg(i) % 360f) + 360f) % 360f
+        return if (deg > 90f && deg < 270f) deg - 180f else deg
+    }
 
-    /** Waiting pieces sit just outside the ring, radially past their start cell. */
-    fun benchCenter(playerIdx: Int, pieceIdx: Int, playerCount: Int): Offset {
+    fun benchAnchor(playerIdx: Int, playerCount: Int): Offset {
         val startIdx = (playerIdx * n) / playerCount
         val startCenter = cellCenter(startIdx)
         val outward = startCenter - Offset(half, half)
         val len = outward.getDistance().takeIf { it > 0f } ?: 1f
         val unit = outward / len
-        // Piece 0 just outside the ring; each subsequent piece a bit further.
-        val distance = (midRadius + cell * 0.9f) + pieceIdx * cell * 0.6f
-        return Offset(half, half) + unit * distance
+        val benchRadius = (innerRadius * half) * 0.72f
+        return Offset(half, half) + unit * benchRadius
+    }
+
+    /** Waiting pieces sit in a neat 2x2 cluster inside the ring near their start cell. */
+    fun benchCenter(playerIdx: Int, pieceIdx: Int, playerCount: Int, piecesPerPlayer: Int): Offset {
+        val anchor = benchAnchor(playerIdx, playerCount)
+        val cols = 2
+        val rows = ((piecesPerPlayer + 1) / 2).coerceAtLeast(1)
+        val spacing = pieceRadius * 2.15f
+        val col = pieceIdx % cols
+        val row = pieceIdx / cols
+        val dx = (col - (cols - 1) / 2f) * spacing
+        val dy = (row - (rows - 1) / 2f) * spacing
+        return Offset(anchor.x + dx, anchor.y + dy)
     }
 }
 
@@ -615,8 +692,8 @@ private fun DrawScope.drawPiece(
     movable: Boolean,
 ) {
     if (movable) {
-        drawCircle(Color(0xFF00E676), radius = radius * 1.35f,
-            center = center, alpha = 0.85f)
+        drawCircle(Color(0xFF00E676), radius = radius * 1.38f,
+            center = center, alpha = 0.88f)
     } else if (highlight) {
         drawCircle(Color(0xFFFFEB3B), radius = radius * 1.25f,
             center = center, alpha = 0.55f)
@@ -624,7 +701,12 @@ private fun DrawScope.drawPiece(
     drawCircle(color = tint, radius = radius, center = center)
     rotate(degrees = tiltDeg, pivot = center) {
         translate(left = center.x - radius, top = center.y - radius) {
-            with(painter) { draw(size = Size(radius * 2f, radius * 2f)) }
+            with(painter) {
+                draw(
+                    size = Size(radius * 2f, radius * 2f),
+                    colorFilter = BlendModeColorFilter(tint, BlendMode.Overlay),
+                )
+            }
         }
     }
 }
@@ -653,7 +735,7 @@ private fun computeRingPieceCenters(
         val pieceIdx = idx % piecesPerPlayer
         val pos = snapshot.pieces[idx]
         if (pos < 0) {
-            geo.benchCenter(pIdx, pieceIdx, playerCount)
+            geo.benchCenter(pIdx, pieceIdx, playerCount, piecesPerPlayer)
         } else {
             val base = geo.cellCenter(pos)
             val stack = byCell[pos]!!
@@ -661,7 +743,7 @@ private fun computeRingPieceCenters(
             else {
                 val rank = stack.indexOf(idx)
                 val angle = (2.0 * PI * rank) / stack.size
-                val spread = geo.cell * 0.22f
+                val spread = geo.cellWidth * 0.25f
                 Offset(
                     base.x + (cos(angle) * spread).toFloat(),
                     base.y + (sin(angle) * spread).toFloat(),
@@ -677,24 +759,26 @@ private fun hitTestRingPiece(
     piecesPerPlayer: Int,
     piecePositions: List<Offset>,
     myId: Int,
-    cell: Float,
+    geo: RingGeometry,
 ): Pair<Int, Int>? {
     val roll = snapshot.currentRoll
-    val candidates = mutableListOf<Triple<Int, Int, Boolean>>()
+    val hitRadius = maxOf(geo.cellWidth * 0.6f, geo.pieceRadius * 1.45f)
+    data class Hit(val playerId: Int, val pieceIdx: Int, val movable: Boolean, val dist: Float)
+    val candidates = mutableListOf<Hit>()
     snapshot.players.forEachIndexed { pIdx, p ->
         for (i in 0 until piecesPerPlayer) {
             val idx = pIdx * piecesPerPlayer + i
-            val c = piecePositions[idx]
-            if ((tap - c).getDistance() < cell * 0.55f) {
+            val dist = (tap - piecePositions[idx]).getDistance()
+            if (dist < hitRadius) {
                 val pos = snapshot.pieces[idx]
                 val movable = p.id == myId && roll != null &&
                         (if (pos == -1) roll == 6 else pos + roll <= snapshot.boardSize - 1)
-                candidates += Triple(p.id, i, movable)
+                candidates += Hit(p.id, i, movable, dist)
             }
         }
     }
-    val best = candidates.firstOrNull { it.first == myId && it.third }
-        ?: candidates.firstOrNull { it.first == myId }
-        ?: candidates.firstOrNull()
-    return best?.let { it.first to it.second }
+    val best = candidates.filter { it.playerId == myId && it.movable }.minByOrNull { it.dist }
+        ?: candidates.filter { it.playerId == myId }.minByOrNull { it.dist }
+        ?: candidates.minByOrNull { it.dist }
+    return best?.let { it.playerId to it.pieceIdx }
 }

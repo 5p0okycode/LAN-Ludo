@@ -16,6 +16,7 @@ dependencies {
     implementation("io.ktor:ktor-network:2.3.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+    implementation("com.openai:openai-java:4.113.0")
 }
 
 java {
@@ -26,4 +27,11 @@ java {
 
 application {
     mainClass = "MainKt"
+}
+
+tasks.register<JavaExec>("runMiniGameTest") {
+    group = "application"
+    description = "Runs the interactive mini-game tester window"
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("MiniGameTestKt")
 }
