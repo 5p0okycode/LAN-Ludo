@@ -16,6 +16,12 @@ data class RemoteState(
     val hostId: Int = -1,
     val hostIp: String = "",
     val maxPlayers: Int = 4,
+    val lobbyId: String = "",
+    val lobbyName: String = "Lobby",
+    val locked: Boolean = false,
+    val fillBots: Boolean = true,
+    val discoverable: Boolean = false,
+    val disconnected: Boolean = false,
     val snapshot: GameSnapshot? = null,
     val turnDeadlineMs: Long? = null,
     val logs: List<String> = emptyList(),
@@ -30,60 +36,86 @@ class GameClient(val host: String, val port: Int) {
     private lateinit var write: ByteWriteChannel
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val writeMutex = Mutex()
-    private var readerJob: Job? = null
-    private var heartbeatJob: Job? = null
+    @Volatile private var release: (() -> Unit)? = null
 
-    suspend fun connect(name: String, targetHost: String = host) = withContext(Dispatchers.IO) {
+    fun close() {
+        scope.cancel()
+        release?.invoke()
+        release = null
+    }
+
+    // Ein Client gehört zu einer Sitzung. Erst die bestätigte Aufnahme öffnet die Lobby.
+    suspend fun connect(
+        name: String,
+        targetHost: String = host,
+        password: String = "",
+        expectedRoom: String? = null,
+        playerId: Int = Random.nextInt(10_000, 999_999),
+    ) = withContext(Dispatchers.IO) {
         val cleanHost = targetHost.trim().ifBlank { host }
         val selector = SelectorManager(Dispatchers.IO)
-        val socket = try {
-            aSocket(selector).tcp().connect(cleanHost, port)
-        } catch (t: Throwable) {
-            runCatching { selector.close() }
-            throw t
-        }
-
-        readerJob?.cancel()
-        heartbeatJob?.cancel()
-
-        val id = Random.nextInt(10_000, 999_999)
-        Snapshot.withMutableSnapshot {
-            myName = name
-            myId = id
-            connectedHost = cleanHost
-            state.value = RemoteState(hostIp = cleanHost)
-        }
-
-        write = socket.openWriteChannel(autoFlush = true)
-        val read = socket.openReadChannel()
-
-        writeMutex.withLock {
-            write.writeStringUtf8(Msg.join(id, name))
-        }
-
-        readerJob = scope.launch {
-            try {
-                while (true) {
-                    val line = read.readUTF8Line() ?: break
-                    handle(line)
-                }
-            } catch (_: Throwable) {
-                // Connection closed
-            } finally {
-                runCatching { socket.close() }
-                runCatching { selector.close() }
+        try {
+            withTimeout(8_000) {
+                val socket = aSocket(selector).tcp().connect(cleanHost, port)
+                release = { socket.close(); selector.close() }
+                check(scope.isActive)
+                val read = socket.openReadChannel()
+                write = socket.openWriteChannel(autoFlush = true)
                 Snapshot.withMutableSnapshot {
-                    state.value = state.value.copy(
-                        logs = state.value.logs + "Disconnected from server."
-                    )
+                    myName = name
+                    myId = playerId
+                    connectedHost = cleanHost
+                    state.value = RemoteState(hostIp = cleanHost)
                 }
+                write.writeStringUtf8(Msg.join(playerId, name, expectedRoom))
+                suspend fun reply(): JsonObject {
+                    val line = read.readUTF8Line(16_384) ?: throw JoinError("Der Host hat die Verbindung beendet.")
+                    return Json.parseToJsonElement(line).jsonObject
+                }
+                var answer = reply()
+                if (answer[Msg.TYPE]?.jsonPrimitive?.content == "challenge") {
+                    val room = answer.getValue("lobbyId").jsonPrimitive.content
+                    if (expectedRoom != null && expectedRoom != room) throw JoinError("Die Lobby hat gewechselt.")
+                    if (password.isEmpty()) throw JoinError("Für diese Lobby brauchst du ein Passwort.")
+                    val nonce = answer.getValue("nonce").jsonPrimitive.content
+                    write.writeStringUtf8(Msg.proof(LobbyAccess.proof(password, room, nonce, playerId)))
+                    answer = reply()
+                }
+                when (answer[Msg.TYPE]?.jsonPrimitive?.content) {
+                    "error" -> throw JoinError(answer["reason"]?.jsonPrimitive?.content ?: "Beitritt abgelehnt.")
+                    "lobby", "state" -> handle(answer.toString())
+                    else -> throw JoinError("Ungültige Antwort des Hosts.")
+                }
+                val accepted = state.value
+                if (accepted.inLobby && (accepted.lobbyPlayers.none { it.id == playerId } ||
+                    (expectedRoom != null && accepted.lobbyId != expectedRoom))) {
+                    throw JoinError("Die ausgewählte Lobby ist nicht mehr verfügbar.")
+                }
+
+                scope.launch {
+                    try {
+                        while (isActive) handle(read.readUTF8Line() ?: break)
+                    } catch (_: Exception) {
+                        // Der Sitzungswechsel beendet auch den Lesevorgang.
+                    } finally {
+                        Snapshot.withMutableSnapshot {
+                            state.value = state.value.copy(disconnected = true)
+                        }
+                        close()
+                    }
+                }
+                scope.launch {
+                    while (isActive) {
+                        delay(10_000)
+                        sendLine(Msg.ping())
+                    }
+                }
+                Unit
             }
-        }
-        heartbeatJob = scope.launch {
-            while (isActive) {
-                delay(10_000)
-                sendLine(Msg.ping())
-            }
+        } catch (e: Throwable) {
+            close()
+            selector.close()
+            throw e
         }
     }
 
@@ -128,6 +160,11 @@ class GameClient(val host: String, val port: Int) {
                 Snapshot.withMutableSnapshot {
                     state.value = state.value.copy(
                         inLobby = true,
+                        lobbyId = obj["lobbyId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        lobbyName = obj["lobbyName"]?.jsonPrimitive?.contentOrNull ?: "Lobby",
+                        locked = obj["locked"]?.jsonPrimitive?.booleanOrNull ?: false,
+                        fillBots = obj["fillBots"]?.jsonPrimitive?.booleanOrNull ?: true,
+                        discoverable = obj["discoverable"]?.jsonPrimitive?.booleanOrNull ?: false,
                         lobbyPlayers = players,
                         hostId = obj["hostId"]!!.jsonPrimitive.int,
                         hostIp = serverHostIp ?: connectedHost,

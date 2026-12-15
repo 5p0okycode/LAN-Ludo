@@ -11,6 +11,7 @@ import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.random.Random
@@ -80,7 +81,7 @@ class ClientHandle(
 ) {
     private val writeMutex = Mutex()
     @Volatile var lastSeenMs: Long = System.currentTimeMillis()
-    @Volatile var hasJoinedGame: Boolean = false
+    val admission = CompletableDeferred<String?>()
 
     suspend fun send(msg: String) {
         writeMutex.withLock {
@@ -89,13 +90,26 @@ class ClientHandle(
     }
 }
 
-class Game(private val handicap: HandicapConfig? = null) {
+class Game(
+    private val handicap: HandicapConfig? = null,
+    private val lobby: LobbyOptions = LobbyOptions(),
+) {
 
     // ---- lobby / players ----
     val players = CopyOnWriteArrayList<Player>()
-    private var phase = Phase.LOBBY
-    private var selectedPlayerCount = 4
-    private var hostId = -1
+    @Volatile private var phase = Phase.LOBBY
+    @Volatile private var selectedPlayerCount = lobby.capacity
+    @Volatile private var hostId = -1
+    private var discoverable = false
+
+    // Nur öffentliche Daten einer aktiven Lobby werden über UDP gemeldet.
+    private fun publicRoom(port: Int): LobbyInfo? {
+        val current = players.toTypedArray()
+        val owner = current.firstOrNull { it.id == hostId } ?: return null
+        if (phase == Phase.ENDED) return null
+        return LobbyInfo(lobby.access.id, lobby.name, owner.name, current.size,
+            selectedPlayerCount, lobby.access.locked, phase == Phase.PLAYING, port)
+    }
 
     // ---- turn state ----
     private var currentTurn = 0
@@ -113,7 +127,7 @@ class Game(private val handicap: HandicapConfig? = null) {
     // ---- comms ----
     private val hostIp: String by lazy { resolveHostLanIp() }
     private val clients = CopyOnWriteArrayList<ClientHandle>()
-    private val incoming = Channel<Pair<Int, JsonObject>>(Channel.UNLIMITED)
+    private val incoming = Channel<Pair<ClientHandle, JsonObject>>(Channel.UNLIMITED)
     private val miniGameChannels = ConcurrentHashMap<Int, Channel<JsonObject>>()
     private val rng = Random.Default
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -122,15 +136,16 @@ class Game(private val handicap: HandicapConfig? = null) {
     private fun miniChannel(pid: Int): Channel<JsonObject> =
         miniGameChannels.computeIfAbsent(pid) { Channel(Channel.UNLIMITED) }
 
-    fun setPlayerCount(n: Int) { selectedPlayerCount = n.coerceIn(2, 10) }
+    fun setPlayerCount(n: Int) { selectedPlayerCount = n.coerceIn(maxOf(2, players.size), 10) }
     fun setHost(id: Int) { hostId = id }
 
     // ------------------------------------------------------------------
     // Server bootstrap
     // ------------------------------------------------------------------
     suspend fun runServer(
-        port: Int = 9002,
+        port: Int = GAME_PORT,
         ready: CompletableDeferred<Unit>? = null,
+        discoveryPort: Int = DISCOVERY_PORT,
     ) = coroutineScope {
         val selector = SelectorManager(Dispatchers.IO)
         val server = try {
@@ -138,79 +153,142 @@ class Game(private val handicap: HandicapConfig? = null) {
                 reuseAddress = true
             }
         } catch (t: Throwable) {
+            selector.close()
             ready?.completeExceptionally(t)
             throw t
         }
-        ready?.complete(Unit)
-        launch { dispatcher() }
-        launch { watchdog() }
-        launch { heartbeat() }
-        while (true) {
-            val socket = server.accept()
-            launch { handleConnection(socket) }
+        // Ohne UDP bleibt der direkte Beitritt per IP verfügbar.
+        val udp = try {
+            DatagramSocket(discoveryPort)
+        } catch (_: java.io.IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
+        discoverable = udp != null
+        try {
+            if (udp != null) launch { LobbyDiscovery.advertise(udp) { publicRoom(port) } }
+            launch { dispatcher() }
+            launch { watchdog() }
+            launch { heartbeat() }
+            ready?.complete(Unit)
+            while (isActive) {
+                val socket = server.accept()
+                launch { handleConnection(socket) }
+            }
+        } finally {
+            udp?.close()
+            server.close()
+            selector.close()
+            scope.cancel()
         }
     }
 
-    // ------------------------------------------------------------------
-    // Connection handling
-    // ------------------------------------------------------------------
+    // Ein abgelehnter Gast erhält weder Spielstände noch eine Möglichkeit zum Steuern.
     private suspend fun handleConnection(socket: Socket) {
-        val read = socket.openReadChannel()
-        val write = socket.openWriteChannel(autoFlush = true)
         var handle: ClientHandle? = null
         try {
+            val read = socket.openReadChannel()
+            val write = socket.openWriteChannel(autoFlush = true)
+            suspend fun message(): JsonObject? {
+                val line = read.readUTF8Line(4096) ?: return null
+                return Json.parseToJsonElement(line).jsonObject
+            }
+            val join = withTimeout(8_000) { message() } ?: return
+            if (join[Msg.TYPE]?.jsonPrimitive?.content != "join") return
+            val id = join["id"]?.jsonPrimitive?.intOrNull ?: return
+            if (id <= 0) return
+            val client = ClientHandle(id, write)
+            val requested = join["lobbyId"]?.jsonPrimitive?.contentOrNull
+            if (requested != null && requested != lobby.access.id) {
+                client.send(Msg.error("Die gewählte Lobby existiert nicht mehr."))
+                return
+            }
+            if (lobby.access.locked) {
+                val nonce = UUID.randomUUID().toString()
+                client.send(Msg.challenge(lobby.access.id, nonce))
+                val proof = withTimeout(8_000) { message() } ?: return
+                val value = proof["value"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                if (proof[Msg.TYPE]?.jsonPrimitive?.content != "proof" ||
+                    !lobby.access.accepts(nonce, id, value)) {
+                    client.send(Msg.error("Falsches Passwort."))
+                    return
+                }
+            }
+
+            handle = client
+            incoming.send(client to join)
+            val rejection = client.admission.await()
+            if (rejection != null) {
+                client.send(Msg.error(rejection))
+                return
+            }
             while (true) {
-                val line = read.readUTF8Line() ?: break
-                val obj = runCatching { Json.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
-                val type = obj[Msg.TYPE]?.jsonPrimitive?.contentOrNull ?: continue
-
-                if (handle != null) handle.lastSeenMs = System.currentTimeMillis()
-
-                when (type) {
-                    "join" -> {
-                        val id = obj["id"]?.jsonPrimitive?.intOrNull ?: continue
-                        if (handle == null) {
-                            handle = ClientHandle(id, write)
-                            clients.add(handle)
-                        }
-                        handle.lastSeenMs = System.currentTimeMillis()
-                        incoming.send(id to obj)
-                    }
-                    "ping" -> runCatching {
-                        handle?.send(Msg.pong()) ?: write.writeStringUtf8(Msg.pong())
-                    }
-                    "pong" -> { /* lastSeenMs already bumped above */ }
-                    "roll" -> handle?.let { incoming.send(it.playerId to obj) }
-                    "move" -> handle?.let { incoming.send(it.playerId to obj) }
-                    "minigame" -> handle?.let { miniChannel(it.playerId).send(obj) }
-                    "setPlayerCount" -> handle?.let { incoming.send(it.playerId to obj) }
-                    "startGame" -> handle?.let { incoming.send(it.playerId to obj) }
+                val obj = message() ?: break
+                client.lastSeenMs = System.currentTimeMillis()
+                when (obj[Msg.TYPE]?.jsonPrimitive?.contentOrNull) {
+                    "ping" -> client.send(Msg.pong())
+                    "pong" -> Unit
+                    "minigame" -> miniChannel(id).send(obj)
+                    "roll", "move", "setPlayerCount", "startGame" -> incoming.send(client to obj)
                 }
             }
-        } catch (_: Throwable) {
-            // Client disconnected or socket errored; handled in finally without cancelling server.
+        } catch (_: Exception) {
+            // Der Abbruch einer einzelnen Verbindung beendet den Server nicht.
         } finally {
-            handle?.let { h ->
-                clients.remove(h)
-                if (clients.none { it.playerId == h.playerId }) {
-                    incoming.trySend(h.playerId to buildJsonObject { put(Msg.TYPE, "leave") })
-                }
-            }
+            handle?.let { h -> incoming.trySend(h to buildJsonObject { put(Msg.TYPE, "leave") }) }
             runCatching { socket.close() }
         }
     }
 
-    // ------------------------------------------------------------------
-    // Lobby
-    // ------------------------------------------------------------------
+    // Der Dispatcher prüft und belegt einen Platz in einem Schritt.
+    private suspend fun admit(client: ClientHandle, obj: JsonObject) {
+        val id = client.playerId
+        val existing = players.firstOrNull { it.id == id }
+        val name = (obj["name"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            .filterNot { it.isISOControl() }.trim().take(MAX_PLAYER_NAME).ifEmpty { "Spieler" }
+        val error = when {
+            clients.any { it.playerId == id } -> "Spieler-ID bereits vergeben. Bitte erneut versuchen."
+            phase == Phase.ENDED -> "Die Partie ist beendet."
+            phase == Phase.PLAYING && existing == null -> "Die Partie läuft bereits."
+            phase == Phase.LOBBY && players.isEmpty() && hostId != -1 && hostId != id ->
+                "Der Host richtet die Lobby noch ein."
+            phase == Phase.LOBBY && existing == null && players.size >= selectedPlayerCount -> "Die Lobby ist voll."
+            else -> null
+        }
+        if (error != null) {
+            client.admission.complete(error)
+            return
+        }
+        clients.add(client)
+        client.admission.complete(null)
+        if (phase == Phase.LOBBY) {
+            if (hostId == -1) hostId = id
+            if (existing == null) {
+                players.add(Player(id, name, 4))
+            } else existing.online = true
+            broadcastLobby()
+        } else {
+            existing?.online = true
+            broadcastState()
+            broadcastSystem("${existing?.name} reconnected.")
+        }
+    }
+
     private suspend fun broadcastLobby() {
         val lobbyPlayers = players.map { LobbyPlayer(it.id, it.name, it.online) }
-        val msg = Msg.lobbyUpdate(lobbyPlayers, hostId, selectedPlayerCount, hostIp)
+        val msg = Msg.lobbyUpdate(lobbyPlayers, hostId, selectedPlayerCount, hostIp, lobby, discoverable)
         clients.forEach { runCatching { it.send(msg) } }
     }
 
     private suspend fun startGame() {
         if (players.isEmpty()) return
+        if (!lobby.fillBots && players.size != selectedPlayerCount) {
+            clients.firstOrNull { it.playerId == hostId }?.let {
+                runCatching { it.send(Msg.error("Es fehlen noch Mitspieler.")) }
+            }
+            return
+        }
         // Put every participant online BEFORE adding offline bots.
         players.forEach { it.online = true }
         val botsNeeded = (selectedPlayerCount - players.size).coerceAtLeast(0)
@@ -303,32 +381,12 @@ class Game(private val handicap: HandicapConfig? = null) {
     // a blocking mini-game never stalls socket reads.
     // ------------------------------------------------------------------
     private suspend fun dispatcher() {
-        for ((pid, obj) in incoming) {
+        for ((client, obj) in incoming) {
+            val pid = client.playerId
             when (obj[Msg.TYPE]?.jsonPrimitive?.contentOrNull) {
-                "join" -> {
-                    val name = obj["name"]?.jsonPrimitive?.contentOrNull?.ifBlank { "Player" } ?: "Player"
-                    if (phase == Phase.LOBBY) {
-                        if (hostId == -1) hostId = pid
-                        val existing = players.firstOrNull { it.id == pid }
-                        if (existing == null) {
-                            players.add(Player(pid, name, 4))
-                        } else {
-                            existing.online = true
-                        }
-                        broadcastLobby()
-                    } else {
-                        val existing = players.firstOrNull { it.id == pid }
-                        if (existing != null) {
-                            existing.online = true
-                            broadcastSystem("${existing.name} reconnected.")
-                            broadcastState()
-                        } else {
-                            clients.firstOrNull { it.playerId == pid }
-                                ?.let { runCatching { it.send(Msg.error("Game already in progress.")) } }
-                        }
-                    }
-                }
+                "join" -> admit(client, obj)
                 "leave" -> {
+                    if (!clients.remove(client)) continue
                     if (clients.none { it.playerId == pid }) {
                         if (phase == Phase.LOBBY) {
                             players.removeIf { it.id == pid }
@@ -349,7 +407,7 @@ class Game(private val handicap: HandicapConfig? = null) {
                 }
                 "setPlayerCount" -> {
                     if (pid == hostId && phase == Phase.LOBBY) {
-                        obj["count"]?.jsonPrimitive?.intOrNull?.let { count ->
+                        (obj["count"] as? JsonPrimitive)?.intOrNull?.let { count ->
                             setPlayerCount(count)
                             broadcastLobby()
                         }
@@ -373,7 +431,7 @@ class Game(private val handicap: HandicapConfig? = null) {
                     scope.launch { handleRoll(pid) }
                 }
                 "move" -> if (phase == Phase.PLAYING) {
-                    val pieceIndex = obj["pieceIndex"]?.jsonPrimitive?.intOrNull ?: continue
+                    val pieceIndex = (obj["pieceIndex"] as? JsonPrimitive)?.intOrNull ?: continue
                     scope.launch { handleMove(pid, pieceIndex) }
                 }
             }

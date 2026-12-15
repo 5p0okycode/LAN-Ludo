@@ -7,7 +7,8 @@ import kotlinx.serialization.json.*
  * Types are discriminated by the "type" field.
  *
  * Client -> Server:
- *   join          {id, name}
+ *   join          {id, name, lobbyId?}
+ *   proof         {value}
  *   setPlayerCount{count}            (host only, lobby phase)
  *   startGame     {}                 (host only, lobby phase)
  *   move          {playerId, pieceIndex}
@@ -16,7 +17,8 @@ import kotlinx.serialization.json.*
  *   pong          {}
  *
  * Server -> Client:
- *   lobby         {hostId, maxPlayers, players:[{id,name,online}]}
+ *   challenge     {lobbyId, nonce}
+ *   lobby         {lobbyId, lobbyName, locked, fillBots, discoverable, hostId, hostIp, maxPlayers, players}
  *   state         {currentTurn, round, winner, pieces, players,
  *                  turnDeadlineMs, safeCells, safeStays}
  *   minigame      {game, stage, ...game-specific fields...}
@@ -30,8 +32,23 @@ object Msg {
 
     // ---------- Client -> Server ----------
 
-    fun join(id: Int, name: String): String = buildJsonObject {
-        put(TYPE, "join"); put("id", id); put("name", name)
+    // Die Suche liefert eine Lobby-ID. Beim manuellen Beitritt ist sie optional.
+    fun join(id: Int, name: String, room: String? = null): String = buildJsonObject {
+        put(TYPE, "join")
+        put("id", id)
+        put("name", name)
+        if (room != null) put("lobbyId", room)
+    }.toLine()
+
+    fun challenge(id: String, nonce: String): String = buildJsonObject {
+        put(TYPE, "challenge")
+        put("lobbyId", id)
+        put("nonce", nonce)
+    }.toLine()
+
+    fun proof(value: String): String = buildJsonObject {
+        put(TYPE, "proof")
+        put("value", value)
     }.toLine()
 
     fun setPlayerCount(count: Int): String = buildJsonObject {
@@ -75,9 +92,16 @@ object Msg {
         hostId: Int,
         maxPlayers: Int,
         hostIp: String = "",
+        lobby: LobbyOptions = LobbyOptions(),
+        discoverable: Boolean = true,
     ): String =
         buildJsonObject {
             put(TYPE, "lobby")
+            put("lobbyId", lobby.access.id)
+            put("lobbyName", lobby.name)
+            put("locked", lobby.access.locked)
+            put("fillBots", lobby.fillBots)
+            put("discoverable", discoverable)
             put("hostId", hostId)
             put("maxPlayers", maxPlayers)
             put("hostIp", hostIp)
