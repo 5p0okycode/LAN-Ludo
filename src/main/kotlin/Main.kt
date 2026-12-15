@@ -6,167 +6,167 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.*
+import java.awt.Dimension
+import kotlin.random.Random
+
+// Eine Sitzung besitzt genau einen Client und gegebenenfalls den lokalen Host.
+class LobbySession(private val request: LobbyRequest) {
+    val client = GameClient(request.room?.address ?: request.address, request.room?.port ?: GAME_PORT)
+    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    var hostJob: Job? = null
+        private set
+
+    suspend fun open() {
+        val id = Random.nextInt(10_000, 999_999)
+        if (request.create) {
+            val ready = CompletableDeferred<Unit>()
+            val game = withContext(Dispatchers.IO) {
+                val options = LobbyOptions(request.roomName, request.seats, request.fillBots,
+                    LobbyAccess(request.password))
+                Game(lobby = options).apply { setHost(id) }
+            }
+            hostJob = io.launch {
+                try {
+                    game.runServer(ready = ready)
+                } catch (e: Exception) {
+                    ready.completeExceptionally(e)
+                }
+            }
+            withTimeout(5_000) { ready.await() }
+        }
+        client.connect(request.name, password = request.password, expectedRoom = request.room?.id,
+            playerId = id)
+    }
+
+    fun close() {
+        client.close()
+        io.cancel()
+    }
+}
 
 fun main() = application {
-    val client = remember { GameClient("127.0.0.1", 9002) }
-    var connectName by remember { mutableStateOf("") }
-    var hostIp by remember { mutableStateOf("127.0.0.1") }
-    var connected by remember { mutableStateOf(false) }
-    var connectError by remember { mutableStateOf<String?>(null) }
-
     Window(
         onCloseRequest = ::exitApplication,
         title = "Ludo LAN",
         state = rememberWindowState(width = 1000.dp, height = 900.dp),
     ) {
-        val scope = rememberCoroutineScope()
-        val s by client.state
-
+        window.minimumSize = Dimension(840, 620)
         MaterialTheme {
-            Box(modifier = Modifier.fillMaxSize()) {
-                when {
-                    !connected -> TitleScreen(
-                        name = connectName,
-                        onNameChange = { connectName = it },
-                        hostIp = hostIp,
-                        onHostIpChange = { hostIp = it },
-                        error = connectError,
-                        onHost = {
-                            scope.launch {
-                                connectError = null
-                                runCatching {
-                                    scope.launch(Dispatchers.IO) {
-                                        runCatching { Game().runServer(9002) }
-                                    }
-                                    delay(200)
-                                    client.connect(connectName.ifBlank { "Host" }, "127.0.0.1")
-                                    connected = true
-                                }.onFailure { connectError = it.message ?: "Failed to host" }
-                            }
-                        },
-                        onJoin = {
-                            scope.launch {
-                                connectError = null
-                                runCatching {
-                                    client.connect(connectName.ifBlank { "Player" }, hostIp.ifBlank { "127.0.0.1" })
-                                    connected = true
-                                }.onFailure { connectError = it.message ?: "Failed to connect" }
-                            }
-                        },
-                    )
-                    s.inLobby -> LobbyScreen(client, s)
-                    else -> GameScreen(client, s)
+            Surface(Modifier.fillMaxSize()) { LobbyApp() }
+        }
+    }
+}
+
+@Composable
+fun LobbyApp(search: suspend () -> List<LobbyInfo> = { LobbyDiscovery.search() }) {
+    val scope = rememberCoroutineScope()
+    var session by remember { mutableStateOf<LobbySession?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var name by remember { mutableStateOf("") }
+
+    DisposableEffect(Unit) { onDispose { session?.close() } }
+
+    fun leave(reason: String? = null) {
+        val old = session
+        old?.close()
+        session = null
+        error = reason
+        if (old?.hostJob != null) {
+            busy = true
+            scope.launch { old.hostJob?.join(); busy = false }
+        }
+    }
+
+    fun connect(request: LobbyRequest) {
+        if (busy) return
+        busy = true
+        error = null
+        scope.launch {
+            val next = LobbySession(request)
+            try {
+                next.open()
+                session = next
+            } catch (e: Exception) {
+                next.close()
+                if (!isActive) throw e
+                error = when (e) {
+                    is JoinError -> e.message
+                    is TimeoutCancellationException -> "Der Host antwortet nicht. Bitte erneut versuchen."
+                    else -> if (request.create) "Host konnte nicht starten. Ist Port $GAME_PORT bereits belegt?"
+                        else "Verbindung fehlgeschlagen. Prüfe Adresse und Netzwerk."
                 }
-                // Overlay is on top and only visible when a mini-game is active.
-                MiniGameOverlay(controller = client.mini, myId = client.myId)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    val active = session
+    if (active == null) {
+        LobbyBrowserScreen(name, { name = it }, busy, error, { error = null }, search, ::connect)
+    } else {
+        val client = active.client
+        val s by client.state
+        Box(Modifier.fillMaxSize()) {
+            when {
+                s.disconnected -> LaunchedEffect(active) { leave("Verbindung zum Host beendet.") }
+                s.inLobby -> LobbyScreen(client, s) { leave() }
+                else -> {
+                    GameScreen(client, s)
+                    MiniGameOverlay(controller = client.mini, myId = client.myId)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun TitleScreen(
-    name: String,
-    onNameChange: (String) -> Unit,
-    hostIp: String,
-    onHostIpChange: (String) -> Unit,
-    error: String?,
-    onHost: () -> Unit,
-    onJoin: () -> Unit,
-) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(32.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text("Ludo LAN", fontSize = 36.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(24.dp))
-        OutlinedTextField(
-            value = name,
-            onValueChange = onNameChange,
-            label = { Text("Player Name") },
-            singleLine = true,
-        )
-        Spacer(Modifier.height(12.dp))
-        OutlinedTextField(
-            value = hostIp,
-            onValueChange = onHostIpChange,
-            label = { Text("Host IP (for Join)") },
-            singleLine = true,
-        )
-        Spacer(Modifier.height(20.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            Button(onClick = onHost) { Text("Host") }
-            OutlinedButton(onClick = onJoin) { Text("Join") }
+private fun LobbyScreen(client: GameClient, s: RemoteState, leave: () -> Unit) {
+    val host = client.myId == s.hostId
+    val count = s.lobbyPlayers.size
+    val free = s.maxPlayers - count
+    Column(Modifier.fillMaxSize().padding(32.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(s.lobbyName, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                Text("Code ${s.lobbyId.take(6).uppercase()}  ·  " + if (s.locked) "Privat" else "Offen")
+            }
+            OutlinedButton(onClick = leave) { Text(if (host) "Lobby schließen" else "Verlassen") }
         }
-        if (error != null) {
-            Spacer(Modifier.height(12.dp))
-            Text(error, color = Color.Red)
+        Text("Host-IP  ${s.hostIp}     ·     $count / ${s.maxPlayers} Plätze belegt")
+        if (host && !s.discoverable) {
+            Text("LAN-Suche nicht verfügbar. Teile die IP-Adresse für den direkten Beitritt.",
+                color = MaterialTheme.colorScheme.error)
         }
-    }
-}
-
-@Composable
-private fun LobbyScreen(client: GameClient, s: RemoteState) {
-    val isHost = client.myId == s.hostId
-    Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text("Lobby", fontSize = 30.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
-        Text("Players: ${s.lobbyPlayers.size} / ${s.maxPlayers}")
-        Spacer(Modifier.height(16.dp))
-
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(s.lobbyPlayers) { p ->
-                val badges = buildList {
-                    if (p.id == s.hostId) add("Host")
-                    if (p.id == client.myId) add("You")
-                }.joinToString(", ")
-                val label = if (badges.isEmpty()) p.name else "${p.name} ($badges)"
-                Text(label, fontSize = 18.sp)
+        HorizontalDivider()
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(s.lobbyPlayers, key = { it.id }) { p ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text(p.name, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                    if (p.id == s.hostId) Text("Host")
+                    if (p.id == client.myId) Text("Du")
+                }
             }
         }
-
-        if (isHost) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text("Max players:")
-                OutlinedButton(
-                    onClick = { client.setPlayerCount((s.maxPlayers - 1).coerceAtLeast(2)) },
-                    enabled = s.maxPlayers > 2,
-                ) { Text("-") }
-                Text("${s.maxPlayers}", fontSize = 18.sp)
-                OutlinedButton(
-                    onClick = { client.setPlayerCount((s.maxPlayers + 1).coerceAtMost(10)) },
-                    enabled = s.maxPlayers < 10,
-                ) { Text("+") }
+        HorizontalDivider()
+        if (host) {
+            SeatCounter(s.maxPlayers, maxOf(2, count), client::setPlayerCount)
+            Text(when {
+                free == 0 -> "Alle Plätze sind belegt."
+                s.fillBots -> "Freie Plätze werden beim Start mit Bots besetzt."
+                else -> "Noch $free freie Plätze. Warte auf Gäste oder reduziere die Plätze."
+            })
+            Button(onClick = { client.startGame() }, enabled = count > 0 && (free == 0 || s.fillBots)) {
+                Text("Spiel starten")
             }
-            Spacer(Modifier.height(12.dp))
-            Button(
-                onClick = { client.startGame() },
-                enabled = s.lobbyPlayers.isNotEmpty(),
-            ) {
-                Text("Start Game")
-            }
-        } else {
-            Text("Waiting for host to start the game…")
-        }
+        } else Text("Warte, bis der Host das Spiel startet.")
     }
 }
